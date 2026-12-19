@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Naukri Auto-Apply</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div>
+            <h1>Naukri Auto-Apply</h1>
+            <p class="subtitle">Internal applications &amp; screening Q&amp;A</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div id="naukriStatusChip" class="status-chip">
+            <span class="dot" id="naukriDot"></span>
+            <span id="naukriChipText">Checking Naukri…</span>
+          </div>
+
+          <div id="naukriButtons" class="btn-group">
+            <button id="btnNaukriLogin" type="button" class="btn btn-secondary">Sign in to Naukri</button>
+            <button id="btnNaukriSave" type="button" class="btn btn-accent hidden">Save Session</button>
+            <button id="btnNaukriCancel" type="button" class="btn btn-ghost hidden">Cancel</button>
+          </div>
+
+          <button id="btnToggleSettings" type="button" class="btn btn-secondary">
+            <span class="dot" id="geminiDot"></span>
+            <span id="geminiBtnText">Gemini Settings</span>
+          </button>
+        </div>
+      </header>
+
+      <section id="settingsDrawer" class="card settings-drawer hidden" aria-label="Gemini and browser settings">
+        <div class="card-head">
+          <h2>API &amp; Browser Settings</h2>
+          <button id="btnCloseSettings" type="button" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <form id="settingsForm" class="settings-grid">
+          <label class="field">
+            <span>Gemini API Key <small id="geminiMaskedHint" class="muted"></small></span>
+            <input
+              id="inputGeminiKey"
+              type="password"
+              autocomplete="off"
+              placeholder="Paste new key to update (leave blank to keep existing)"
+            />
+          </label>
+          <label class="field">
+            <span>Gemini Model</span>
+            <input id="inputGeminiModel" type="text" placeholder="gemini-3.5-flash-lite" />
+          </label>
+          <label class="field checkbox-field">
+            <input id="inputHeadless" type="checkbox" />
+            <span>Run browser hidden (headless). Leave unchecked — Naukri WAF often blocks headless browsers.</span>
+          </label>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary">Save Settings</button>
+          </div>
+        </form>
+      </section>
+
+      <div id="toastBanner" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <main class="grid-main">
+        <!-- Left/Top Primary Workflow -->
+        <section class="card launch-card">
+          <div class="card-head">
+            <div>
+              <h2>Search URL</h2>
+              <p class="card-desc">
+                Paste a Naukri search link. External company-site jobs are skipped automatically.
+              </p>
+            </div>
+            <span id="urlSavedBadge" class="badge badge-muted hidden">Saved</span>
+          </div>
+
+          <form id="launchForm" class="launch-form">
+            <div class="url-row">
+              <input
+                id="inputNaukriUrl"
+                type="text"
+                inputmode="url"
+                required
+                placeholder="https://www.naukri.com/full-stack-developer-jobs?k=..."
+                aria-label="Naukri job search URL"
+              />
+              <button id="btnStartRun" type="submit" class="btn btn-primary btn-lg">
+                Start Applying
+              </button>
+              <button id="btnStopRun" type="button" class="btn btn-danger btn-lg hidden">
+                Stop Run
+              </button>
+            </div>
+
+            <div id="recentUrlsWrap" class="recent-urls hidden">
+              <span class="muted">Recent:</span>
+              <div id="recentUrlsList" class="recent-chips"></div>
+            </div>
+
+            <div class="pacing-bar">
+              <div class="pacing-group">
+                <span class="label-sm">Pacing</span>
+                <div class="seg-group" role="group" aria-label="Pacing preset">
+                  <button type="button" class="seg-btn" data-preset="fast">Fast</button>
+                  <button type="button" class="seg-btn active" data-preset="safe">Safe</button>
+                  <button type="button" class="seg-btn" data-preset="careful">Careful</button>
+                  <button type="button" class="seg-btn" data-preset="custom">Custom</button>
+                </div>
+              </div>
+
+              <div id="customDelayInputs" class="custom-delays hidden">
+                <label class="mini-field">
+                  <span>Min (s)</span>
+                  <input id="inputMinDelay" type="number" min="2" max="180" step="1" value="4" />
+                </label>
+                <label class="mini-field">
+                  <span>Max (s)</span>
+                  <input id="inputMaxDelay" type="number" min="2" max="240" step="1" value="8" />
+                </label>
+              </div>
+
+              <label class="mini-field" title="Maximum applications in 24h (0 = unlimited)">
+                <span>Daily Cap</span>
+                <input id="inputDailyCap" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
+              </label>
+
+              <label class="mini-field" title="Maximum search pages to crawl (0 = unlimited)">
+                <span>Max Pages</span>
+                <input id="inputMaxPages" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
+              </label>
+
+              <label
+                class="toggle-field"
+                title="Run Chromium hidden (headless). Keep off (Visible) if Naukri WAF blocks headless browsers."
+              >
+                <span class="label-sm">Browser Mode</span>
+                <span class="toggle-control">
+                  <input id="toggleHeadless" type="checkbox" aria-label="Headless browser mode" />
+                  <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                  <span id="toggleHeadlessLabel" class="toggle-text">Visible</span>
+                </span>
+              </label>
+            </div>
+            <p class="safety-note">
+              Minimum 2s delay between jobs, with a pause every 10 applications.
+            </p>
+          </form>
+
+          <!-- Live Run Strip -->
+          <div id="liveRunStrip" class="live-strip hidden">
+            <div class="live-top">
+              <div class="live-title">
+                <span id="liveSpinner" class="spinner"></span>
+                <span id="liveMessage">Preparing browser…</span>
+              </div>
+              <span id="liveCountdown" class="mono live-timer"></span>
+            </div>
+            <div id="liveProgressTrack" class="progress-track hidden">
+              <div id="liveProgressFill" class="progress-fill"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Resume Section -->
+        <section class="card resume-card">
+          <div class="card-head">
+            <div>
+              <h2>Resume</h2>
+              <p class="card-desc">
+                Parsed once with Gemini to answer screening questions.
+              </p>
+            </div>
+            <div class="btn-group">
+              <button id="btnTogglePaste" type="button" class="btn btn-secondary btn-sm">Paste Text</button>
+              <button id="btnClearResume" type="button" class="btn btn-ghost btn-sm hidden">Clear</button>
+            </div>
+          </div>
+
+          <div id="resumeUploadZone" class="dropzone" tabindex="0">
+            <input
+              id="inputResumeFile"
+              type="file"
+              accept=".pdf,.docx,.doc,.txt,.md,.rtf"
+              class="sr-only"
+            />
+            <div class="dropzone-body">
+              <p class="drop-title">Drop your resume here or <button id="btnBrowseResume" type="button" class="link-btn">choose a file</button></p>
+              <p class="muted">Supports PDF, DOCX, DOC, RTF, TXT, MD (up to 10 MB)</p>
+            </div>
+          </div>
+
+          <div id="resumePasteBox" class="paste-box hidden">
+            <textarea
+              id="inputResumeText"
+              rows="6"
+              placeholder="Paste your full resume text here…"
+            ></textarea>
+            <div class="paste-actions">
+              <button id="btnParseText" type="button" class="btn btn-primary">Parse Resume with Gemini</button>
+            </div>
+          </div>
+
+          <div id="resumeParsingRow" class="parsing-row hidden">
+            <span class="spinner"></span>
+            <span>Parsing resume with Gemini…</span>
+          </div>
+
+          <div id="resumeSummaryCard" class="resume-summary hidden">
+            <div class="resume-summary-top">
+              <div>
+                <strong id="resName">Candidate</strong>
+                <span id="resRole" class="muted"></span>
+              </div>
+              <span id="resMeta" class="badge badge-green">Ready</span>
+            </div>
+            <p id="resSummary" class="res-blurb"></p>
+            <div id="resSkills" class="skill-chips"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Stats & Job History -->
+      <section class="card history-card">
+        <div class="stats-row">
+          <div class="stat-box">
+            <span class="stat-label">Applied (24h)</span>
+            <strong id="statApplied24h" class="stat-val accent-green">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Total Applied</span>
+            <strong id="statApplied" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">External</span>
+            <strong id="statExternal" class="stat-val accent-amber">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Already Applied</span>
+            <strong id="statAlready" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Failed</span>
+            <strong id="statFailed" class="stat-val accent-red">0</strong>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="filter-pills" id="filterPills" role="tablist">
+            <button type="button" class="pill active" data-status="ALL">All</button>
+            <button type="button" class="pill" data-status="APPLIED">Applied</button>
+            <button type="button" class="pill" data-status="SKIPPED_EXTERNAL">External</button>
+            <button type="button" class="pill" data-status="ALREADY_APPLIED">Already Applied</button>
+            <button type="button" class="pill" data-status="FAILED">Failed</button>
+          </div>
+
+          <div class="toolbar-right">
+            <input id="inputSearchJobs" type="search" placeholder="Filter by title or company…" />
+            <button id="btnClearHistory" type="button" class="btn btn-ghost btn-sm">Clear History</button>
+          </div>
+        </div>
+
+        <div id="jobsList" class="jobs-list">
+          <div class="empty-state">No jobs processed yet.</div>
+        </div>
+      </section>
+
+      <!-- Collapsible Runner Logs -->
+      <section class="card logs-card">
+        <button id="btnToggleLogs" type="button" class="logs-toggle">
+          <span>Activity Logs</span>
+          <span id="logsChevron" class="muted">Show</span>
+        </button>
+        <pre id="logsOutput" class="logs-pre hidden"></pre>
+      </section>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
