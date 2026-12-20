@@ -228,15 +228,15 @@ def is_login_redirect(page: Page) -> bool:
 class SafetyPacing:
     """Human-like delays and safety caps to keep the Naukri account safe."""
 
-    min_delay_seconds: float = 4.0
-    max_delay_seconds: float = 8.0
+    min_delay_seconds: float = 0.0
+    max_delay_seconds: float = 0.0
     batch_pause_every: int = 10
-    batch_pause_min_seconds: float = 20.0
-    batch_pause_max_seconds: float = 35.0
+    batch_pause_min_seconds: float = 0.0
+    batch_pause_max_seconds: float = 0.0
     max_applications_per_day: int = 0
     max_pages: int = 0
     headless: bool = False
-    enforce_safety_floor: bool = True
+    enforce_safety_floor: bool = False
 
     def normalized(self) -> SafetyPacing:
         min_d = float(self.min_delay_seconds)
@@ -467,66 +467,56 @@ class NaukriApplyBot:
                     logger.info(stats.stopped_reason)
                     return stats
 
-                remaining_tabs = self._precheck_page_cards(
-                    context, search_page, cards, seen_in_run, stats
-                )
-                try:
-                    if stats.blocked or not stats.session_valid:
+                for card in cards:
+                    if self.stop_event.is_set():
+                        stats.stopped_reason = "Stopped by user."
+                        break
+
+                    if card.job_id in seen_in_run or self.store.should_skip(card.job_id):
+                        stats.skipped_seen += 1
+                        continue
+                    seen_in_run.add(card.job_id)
+
+                    applied_24h = self.store.count_applied_last_24h()
+                    if (
+                        self.pacing.max_applications_per_day > 0
+                        and applied_24h >= self.pacing.max_applications_per_day
+                    ):
+                        stats.stopped_reason = (
+                            f"Reached daily safety cap ({applied_24h}/"
+                            f"{self.pacing.max_applications_per_day} in 24h)."
+                        )
+                        logger.info(stats.stopped_reason)
                         return stats
 
-                    for card, job_page, prechecked_button in remaining_tabs:
-                        if self.stop_event.is_set():
-                            stats.stopped_reason = "Stopped by user."
-                            break
-
-                        applied_24h = self.store.count_applied_last_24h()
-                        if (
-                            self.pacing.max_applications_per_day > 0
-                            and applied_24h >= self.pacing.max_applications_per_day
-                        ):
-                            stats.stopped_reason = (
-                                f"Reached daily safety cap ({applied_24h}/"
-                                f"{self.pacing.max_applications_per_day} in 24h)."
-                            )
-                            logger.info(stats.stopped_reason)
-                            return stats
-
-                        self._scroll_to_job_card(search_page, card)
+                    self._scroll_to_job_card(search_page, card)
+                    if self.pacing.max_delay_seconds > 0:
                         if not self._human_delay("Waiting safely before next job"):
                             stats.stopped_reason = "Stopped by user."
                             return stats
 
-                        was_applied = self._process_job_card(
-                            context,
-                            card,
-                            stats,
-                            preopened_page=job_page,
-                            prechecked_button=prechecked_button,
-                        )
-                        if stats.blocked or not stats.session_valid:
-                            return stats
+                    was_applied = self._process_job_card(
+                        context,
+                        card,
+                        stats,
+                    )
+                    if stats.blocked or not stats.session_valid:
+                        return stats
 
-                        if was_applied:
-                            applied_since_break += 1
-                            if applied_since_break >= self.pacing.batch_pause_every:
-                                applied_since_break = 0
-                                breather = random.uniform(
-                                    self.pacing.batch_pause_min_seconds,
-                                    self.pacing.batch_pause_max_seconds,
-                                )
-                                if not self._interruptible_sleep(
-                                    breather,
-                                    "Taking a natural breather to prevent Naukri rate-limiting",
-                                ):
-                                    stats.stopped_reason = "Stopped by user."
-                                    return stats
-                finally:
-                    for _, leftover_page, _ in remaining_tabs:
-                        try:
-                            if not leftover_page.is_closed():
-                                leftover_page.close()
-                        except Exception:  # noqa: BLE001
-                            pass
+                    if was_applied and self.pacing.batch_pause_max_seconds > 0:
+                        applied_since_break += 1
+                        if applied_since_break >= self.pacing.batch_pause_every:
+                            applied_since_break = 0
+                            breather = random.uniform(
+                                self.pacing.batch_pause_min_seconds,
+                                self.pacing.batch_pause_max_seconds,
+                            )
+                            if not self._interruptible_sleep(
+                                breather,
+                                "Taking a natural breather to prevent Naukri rate-limiting",
+                            ):
+                                stats.stopped_reason = "Stopped by user."
+                                return stats
 
                 if self.stop_event.is_set():
                     stats.stopped_reason = "Stopped by user."
@@ -710,7 +700,6 @@ class NaukriApplyBot:
                     if not href:
                         continue
 
-                self.sleep_fn(random.uniform(2.0, 4.0))
                 loc.click(timeout=8_000)
                 page.wait_for_timeout(2_500)
                 page.wait_for_selector(CARD_CONTAINER_SELECTOR, timeout=12_000)
@@ -962,8 +951,7 @@ class NaukriApplyBot:
                 stats.skipped_external += 1
                 return False
 
-            # Natural reading pause + subtle scroll
-            self.sleep_fn(random.uniform(0.6, 1.4))
+            self._wait_for_apply_state(job_page)
             try:
                 job_page.evaluate("window.scrollBy(0, 260)")
             except Exception:  # noqa: BLE001
@@ -1159,6 +1147,15 @@ class NaukriApplyBot:
                 job_page.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _wait_for_apply_state(self, job_page: Page, timeout_ms: int = 8_000) -> None:
+        """Wait for the SPA job page to render either an Apply button or Already Applied state."""
+        combined = ", ".join((*ALREADY_APPLIED_SELECTORS, *APPLY_BUTTON_SELECTORS))
+        try:
+            job_page.wait_for_selector(combined, state="visible", timeout=timeout_ms)
+        except Exception:  # noqa: BLE001
+            # Let _inspect_apply_button decide (e.g. closed/unavailable job).
+            pass
 
     def _inspect_apply_button(self, job_page: Page) -> tuple[str, Locator | None]:
         for selector in ALREADY_APPLIED_SELECTORS:
@@ -1615,7 +1612,7 @@ class NaukriApplyBot:
                 interacted = True
             except Exception:  # noqa: BLE001
                 try:
-                    field_loc.press_sequentially(decision.answer, delay=25)
+                    field_loc.press_sequentially(decision.answer, delay=0)
                     interacted = True
                 except Exception:  # noqa: BLE001
                     pass
@@ -1641,7 +1638,7 @@ class NaukriApplyBot:
         # For contenteditable/chat inputs where Save/Send might wake up after typing or Enter
         if field_loc is not None and interacted:
             try:
-                field_loc.press_sequentially(" ", delay=10)
+                field_loc.press_sequentially(" ", delay=0)
                 field_loc.press("Backspace")
             except Exception:  # noqa: BLE001
                 pass
@@ -1857,7 +1854,6 @@ class NaukriApplyBot:
                 decision.answer,
             )
 
-            self.sleep_fn(random.uniform(0.8, 1.5))
             submitted = self._submit_drawer_answer(
                 drawer, decision, field_type, options, field_loc
             )

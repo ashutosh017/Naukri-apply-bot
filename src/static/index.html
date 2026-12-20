@@ -106,21 +106,21 @@
               <div class="pacing-group">
                 <span class="label-sm">Pacing</span>
                 <div class="seg-group" role="group" aria-label="Pacing preset">
-                  <button type="button" class="seg-btn" data-preset="fast">Fast</button>
-                  <button type="button" class="seg-btn active" data-preset="safe">Safe</button>
-                  <button type="button" class="seg-btn" data-preset="careful">Careful</button>
-                  <button type="button" class="seg-btn" data-preset="custom">Custom</button>
+                  <button type="button" class="seg-btn active" data-preset="instant" title="0s delay between jobs">Instant (0s)</button>
+                  <button type="button" class="seg-btn" data-preset="fast" title="2–5s random delay between jobs">Fast (2–5s)</button>
+                  <button type="button" class="seg-btn" data-preset="safe" title="4–8s random delay between jobs">Safe (4–8s)</button>
+                  <button type="button" class="seg-btn" data-preset="custom" title="Set custom min/max delay">Custom</button>
                 </div>
               </div>
 
               <div id="customDelayInputs" class="custom-delays hidden">
                 <label class="mini-field">
                   <span>Min (s)</span>
-                  <input id="inputMinDelay" type="number" min="2" max="180" step="1" value="4" />
+                  <input id="inputMinDelay" type="number" min="0" max="180" step="1" value="0" />
                 </label>
                 <label class="mini-field">
                   <span>Max (s)</span>
-                  <input id="inputMaxDelay" type="number" min="2" max="240" step="1" value="8" />
+                  <input id="inputMaxDelay" type="number" min="0" max="240" step="1" value="0" />
                 </label>
               </div>
 
@@ -146,8 +146,8 @@
                 </span>
               </label>
             </div>
-            <p class="safety-note">
-              Minimum 2s delay between jobs, with a pause every 10 applications.
+            <p id="pacingDescription" class="safety-note">
+              Instant (0s): opens each job one by one, waits for it to load, and applies with no extra delay between jobs.
             </p>
           </form>
 

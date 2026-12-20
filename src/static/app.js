@@ -9,7 +9,7 @@
   const state = {
     statusFilter: "ALL",
     searchQuery: "",
-    preset: "safe",
+    preset: "instant",
     resume: null,
     serverData: null,
     maxWaitObserved: 0,
@@ -100,8 +100,8 @@
         LS_PACING_KEY,
         JSON.stringify({
           preset: state.preset,
-          min: Number(el("inputMinDelay").value) || 4,
-          max: Number(el("inputMaxDelay").value) || 8,
+          min: Math.max(0, Number(el("inputMinDelay").value) || 0),
+          max: Math.max(0, Number(el("inputMaxDelay").value) || 0),
           dailyCap: Number(el("inputDailyCap").value) || 0,
           maxPages: Number(el("inputMaxPages").value) || 0,
         })
@@ -121,11 +121,12 @@
 
       const pacing = JSON.parse(window.localStorage.getItem(LS_PACING_KEY) || "null");
       if (pacing) {
-        const preset = pacing.preset || "safe";
+        const preset = pacing.preset || "instant";
         applyPreset(preset, false);
         if (preset === "custom") {
-          if (pacing.min) el("inputMinDelay").value = Math.max(2, pacing.min);
-          if (pacing.max) el("inputMaxDelay").value = Math.max(2, pacing.max);
+          if (pacing.min != null) el("inputMinDelay").value = Math.max(0, Number(pacing.min) || 0);
+          if (pacing.max != null) el("inputMaxDelay").value = Math.max(0, Number(pacing.max) || 0);
+          updatePacingDescription();
         }
         if (pacing.dailyCap != null) el("inputDailyCap").value = Math.max(0, Number(pacing.dailyCap) || 0);
         if (pacing.maxPages != null) el("inputMaxPages").value = Math.max(0, Number(pacing.maxPages) || 0);
@@ -139,12 +140,32 @@
     } catch (_) {}
   }
 
+  function updatePacingDescription() {
+    const desc = el("pacingDescription");
+    if (!desc) return;
+    if (state.preset === "instant") {
+      desc.textContent = "Instant (0s): opens each job one by one, waits for it to load, and applies with no extra delay between jobs.";
+    } else if (state.preset === "fast") {
+      desc.textContent = "Fast (2–5s): waits 2–5s randomly between jobs after each one finishes.";
+    } else if (state.preset === "safe") {
+      desc.textContent = "Safe (4–8s): waits 4–8s randomly between jobs after each one finishes.";
+    } else {
+      const minD = Math.max(0, Number(el("inputMinDelay").value) || 0);
+      const maxD = Math.max(minD, Number(el("inputMaxDelay").value) || 0);
+      desc.textContent = `Custom (${minD}–${maxD}s): waits ${minD}–${maxD}s randomly between jobs after each one finishes.`;
+    }
+  }
+
   function applyPreset(preset, persist = true) {
     state.preset = preset;
     document.querySelectorAll(".seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.preset === preset);
     });
-    if (preset === "fast") {
+    if (preset === "instant") {
+      el("inputMinDelay").value = 0;
+      el("inputMaxDelay").value = 0;
+      el("customDelayInputs").classList.add("hidden");
+    } else if (preset === "fast") {
       el("inputMinDelay").value = 2;
       el("inputMaxDelay").value = 5;
       el("customDelayInputs").classList.add("hidden");
@@ -152,13 +173,10 @@
       el("inputMinDelay").value = 4;
       el("inputMaxDelay").value = 8;
       el("customDelayInputs").classList.add("hidden");
-    } else if (preset === "careful") {
-      el("inputMinDelay").value = 10;
-      el("inputMaxDelay").value = 20;
-      el("customDelayInputs").classList.add("hidden");
     } else {
       el("customDelayInputs").classList.remove("hidden");
     }
+    updatePacingDescription();
     if (persist) savePacingToLocalStorage();
   }
 
@@ -507,8 +525,8 @@
       pushRecentUrl(naukriUrl);
       savePacingToLocalStorage();
 
-      const minDelay = Math.max(2, Number(el("inputMinDelay").value) || 4);
-      const maxDelay = Math.max(minDelay, Number(el("inputMaxDelay").value) || 8);
+      const minDelay = Math.max(0, Number(el("inputMinDelay").value) || 0);
+      const maxDelay = Math.max(minDelay, Number(el("inputMaxDelay").value) || 0);
       el("inputMinDelay").value = minDelay;
       el("inputMaxDelay").value = maxDelay;
 
@@ -547,7 +565,10 @@
     });
 
     ["inputMinDelay", "inputMaxDelay", "inputDailyCap", "inputMaxPages"].forEach((id) => {
-      el(id).addEventListener("change", savePacingToLocalStorage);
+      el(id).addEventListener("change", () => {
+        updatePacingDescription();
+        savePacingToLocalStorage();
+      });
     });
 
     el("toggleHeadless").addEventListener("change", (e) => {

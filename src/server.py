@@ -114,8 +114,8 @@ class ApplyRunner:
         *,
         search_url: str,
         resume_payload: dict[str, Any] | None = None,
-        min_delay_seconds: float = 4.0,
-        max_delay_seconds: float = 8.0,
+        min_delay_seconds: float = 0.0,
+        max_delay_seconds: float = 0.0,
         max_applications_per_day: int = 0,
         max_pages: int = 0,
         headless: bool | None = None,
@@ -152,10 +152,12 @@ class ApplyRunner:
         pacing = SafetyPacing(
             min_delay_seconds=float(min_delay_seconds),
             max_delay_seconds=float(max_delay_seconds),
+            batch_pause_min_seconds=0.0,
+            batch_pause_max_seconds=0.0,
             max_applications_per_day=int(max_applications_per_day),
             max_pages=int(max_pages),
             headless=headless_resolved,
-            enforce_safety_floor=True,
+            enforce_safety_floor=False,
         ).normalized()
 
         with self._lock:
@@ -182,7 +184,9 @@ class ApplyRunner:
             self._thread = worker
             worker.start()
 
-        return True, f"Started applying with {pacing.min_delay_seconds:.0f}–{pacing.max_delay_seconds:.0f}s safe pacing."
+        if pacing.max_delay_seconds > 0:
+            return True, f"Started applying one by one with {pacing.min_delay_seconds:.0f}–{pacing.max_delay_seconds:.0f}s pacing."
+        return True, "Started applying one by one immediately (no delay)."
 
     def _on_status(self, fields: dict[str, Any]) -> None:
         with self._lock:
@@ -552,8 +556,8 @@ def make_handler(
 
             if path == "/api/run/start":
                 try:
-                    min_d = float(body.get("min_delay_seconds", 4.0))
-                    max_d = float(body.get("max_delay_seconds", 8.0))
+                    min_d = float(body.get("min_delay_seconds", 0.0))
+                    max_d = float(body.get("max_delay_seconds", 0.0))
                     daily_cap = int(body.get("max_applications_per_day") or 0)
                     max_pages = int(body.get("max_pages") or 0)
                 except (TypeError, ValueError):
