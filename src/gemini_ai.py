@@ -1,4 +1,4 @@
-"""Gemini API integration for resume parsing and Naukri sidepanel screening Q&A."""
+"""Gemini API integration for resume parsing, screening Q&A, and hiring-manager notes."""
 
 from __future__ import annotations
 
@@ -387,22 +387,36 @@ def _normalize_decision(
     )
 
 
+class HiringNote(BaseModel):
+    """Short tailored hiring-manager note for required Wellfound note fields."""
+
+    note: str = Field(
+        description=(
+            "Concise 2-3 sentence note tailored to the role and company, grounded strictly "
+            "in the candidate's resume without placeholders or fabricated claims."
+        )
+    )
+
+
 def answer_screening_question(
     *,
     question: str,
     options: list[str] | None,
     resume: ParsedResume | Mapping[str, Any],
     field_type: str = "text",
+    platform: str = "naukri",
     job_meta: Mapping[str, Any] | None = None,
     qa_history: list[dict[str, str]] | None = None,
     client: genai.Client | None = None,
     api_key: str | None = None,
     model: str | None = None,
 ) -> ScreeningDecision:
-    """Answer a Naukri sidepanel question from the parsed resume, guessing sensibly when absent."""
+    """Answer a screening question from the full parsed resume, matching job currency/market norms."""
     genai_client = _get_client(client=client, api_key=api_key)
     resume_dict = resume.model_dump() if isinstance(resume, BaseModel) else dict(resume)
     cleaned_options = [opt.strip() for opt in (options or []) if opt and opt.strip()]
+    platform_norm = (platform or "naukri").strip().lower()
+    platform_label = "Wellfound" if platform_norm == "wellfound" else "Naukri.com"
 
     if cleaned_options:
         opts_block = "\n".join(f"- {opt}" for opt in cleaned_options)
@@ -426,10 +440,16 @@ def answer_screening_question(
             "Return ONLY a number (digits or decimal like '2', '6.5', '15') in `answer`. "
             "No units, words, or symbols."
         )
+    elif field_type == "textarea":
+        format_rules = (
+            "FIELD TYPE: Multi-line text response (`<textarea>`).\n"
+            "Return a concise, natural 1-3 sentence response grounded in the resume. "
+            "No preamble, placeholders, or commentary."
+        )
     else:
         format_rules = (
             "FIELD TYPE: Short text/chat input.\n"
-            "Return ONLY the concise form-ready answer (e.g., '2', '15 Days', '8 LPA', 'Yes', "
+            "Return ONLY the concise form-ready answer (e.g., '2', '15 Days', '8 LPA' or '$90,000' matching the job currency, 'Yes', "
             "or a brief 1-sentence response if open-ended). No preamble or commentary."
         )
 
@@ -441,17 +461,20 @@ def answer_screening_question(
     job_block = json.dumps(dict(job_meta or {}), indent=2, ensure_ascii=False)
 
     prompt = (
-        "You are filling out an employer's screening questionnaire sidepanel on Naukri.com "
+        f"You are filling out an employer's screening questionnaire on {platform_label} "
         "on behalf of the candidate.\n\n"
         "ANSWERING POLICY:\n"
         "1. FROM RESUME: Whenever the question asks about information present in the resume "
         "(skills, years of experience, role, projects, education, location, contact details), "
-        "answer accurately using the resume and set source='resume'.\n"
+        "answer accurately using the full resume (including raw_text) and set source='resume'.\n"
         "2. OUT OF RESUME (INTELLIGENT GUESS): Many screening questions ask details NOT written in a resume "
-        "(e.g., Current CTC, Expected CTC, Notice Period, willingness to relocate, shift/hybrid flexibility, "
+        "(e.g., Current/Expected compensation, Notice Period, willingness to relocate, shift/hybrid flexibility, "
         "work authorization, availability to join, or experience with an adjacent tool). "
-        "For ANY question not directly in the resume, you MUST make a realistic, smart, candidate-favorable "
-        "guess grounded in the candidate's experience level and Indian tech market norms, and set source='guess'.\n"
+        "For ANY question not directly in the resume, make a realistic, smart, candidate-favorable guess "
+        "grounded in the candidate's experience level and MATCH THE CURRENCY, LOCATION, AND MARKET NORMS "
+        "shown in JOB CONTEXT (for example, USD for $-denominated or US/global remote roles, EUR/GBP for "
+        "European/UK roles, and INR/LPA only when the listing specifies India or provides no currency/region signal). "
+        "Set source='guess'.\n"
         "3. NEVER refuse or say 'Not mentioned in resume', 'N/A', or 'Unknown'. Always provide a valid, concrete answer.\n"
         "4. Stay consistent with PREVIOUS Q&A IN THIS APPLICATION.\n\n"
         f"{format_rules}\n\n"
@@ -475,3 +498,56 @@ def answer_screening_question(
 
     raw_decision = _invoke_with_fallback(_invoke, explicit_model=model)
     return _normalize_decision(raw_decision, field_type=field_type, options=cleaned_options)
+
+
+def generate_hiring_note(
+    *,
+    resume: ParsedResume | Mapping[str, Any],
+    job_meta: Mapping[str, Any] | None = None,
+    prompt_label: str = "",
+    max_chars: int = 500,
+    client: genai.Client | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> str:
+    """Generate a concise 2-3 sentence tailored hiring-manager note for required Wellfound note fields."""
+    genai_client = _get_client(client=client, api_key=api_key)
+    resume_dict = resume.model_dump() if isinstance(resume, BaseModel) else dict(resume)
+    job_block = json.dumps(dict(job_meta or {}), indent=2, ensure_ascii=False)
+    label_hint = prompt_label.strip() or "Write a short note to the hiring manager."
+
+    prompt = (
+        "Write a concise, genuine 2-3 sentence note to the hiring manager for a Wellfound job application.\n\n"
+        "RULES:\n"
+        "1. Ground every skill, project, and experience claim strictly in the candidate's resume (including raw_text).\n"
+        "2. Tie the candidate's background directly to the role/company details in JOB CONTEXT.\n"
+        "3. Keep it crisp, human, and direct (no buzzwords, no salutations fluff, no brackets or placeholders like [Company]).\n"
+        f"4. Stay within {max(120, int(max_chars))} characters.\n\n"
+        f"FORM PROMPT:\n{label_hint}\n\n"
+        f"CANDIDATE PARSED RESUME:\n{json.dumps(resume_dict, indent=2, ensure_ascii=False)}\n\n"
+        f"JOB CONTEXT:\n{job_block}\n"
+    )
+
+    def _invoke(target_model: str) -> str:
+        response = genai_client.models.generate_content(
+            model=target_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=HiringNote,
+                temperature=0.3,
+            ),
+        )
+        try:
+            parsed = _parse_structured(response, HiringNote)
+            return parsed.note.strip()
+        except Exception:  # noqa: BLE001
+            raw = (getattr(response, "text", None) or "").strip()
+            if not raw:
+                raise
+            return raw
+
+    note = _invoke_with_fallback(_invoke, explicit_model=model).strip()
+    if max_chars > 0 and len(note) > max_chars:
+        note = note[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-") + "."
+    return note

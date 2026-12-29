@@ -3,18 +3,71 @@
   const LS_RECENT_URLS_KEY = "naukri_recent_urls";
   const LS_RESUME_KEY = "naukri_resume_parsed";
   const LS_PACING_KEY = "naukri_pacing";
+  const LS_WF_PACING_KEY = "wellfound_pacing";
+  const LS_MODE_KEY = "apply_run_mode";
 
   const el = (id) => document.getElementById(id);
 
   const state = {
+    mode: "naukri",
+    platformFilter: "ALL",
     statusFilter: "ALL",
     searchQuery: "",
-    preset: "instant",
+    presets: {
+      naukri: "instant",
+      wellfound: "instant",
+    },
     resume: null,
     serverData: null,
     maxWaitObserved: 0,
     logsOpen: false,
     savingHeadless: false,
+    pendingStart: null, // { payload, queue: ["naukri" | "wellfound"] }
+  };
+
+  const PLATFORM_CONFIG = {
+    naukri: {
+      label: "Naukri",
+      lsKey: LS_PACING_KEY,
+      groupId: "naukriPresetGroup",
+      customWrapId: "customDelayInputs",
+      minId: "inputMinDelay",
+      maxId: "inputMaxDelay",
+      dailyCapId: "inputDailyCap",
+      maxPagesId: "inputMaxPages",
+      descId: "pacingDescription",
+      toggleId: "toggleHeadless",
+      toggleLabelId: "toggleHeadlessLabel",
+      settingsInputId: "inputHeadless",
+      dotId: "naukriDot",
+      chipTextId: "naukriChipText",
+      loginBtnId: "btnNaukriLogin",
+      saveBtnId: "btnNaukriSave",
+      cancelBtnId: "btnNaukriCancel",
+      instantDesc:
+        "Instant (0s): opens each Naukri job one by one and applies with no extra delay between jobs.",
+    },
+    wellfound: {
+      label: "Wellfound",
+      lsKey: LS_WF_PACING_KEY,
+      groupId: "wellfoundPresetGroup",
+      customWrapId: "wfCustomDelayInputs",
+      minId: "inputWfMinDelay",
+      maxId: "inputWfMaxDelay",
+      dailyCapId: "inputWfDailyCap",
+      maxPagesId: "inputWfMaxPages",
+      descId: "wfPacingDescription",
+      toggleId: "toggleWfHeadless",
+      toggleLabelId: "toggleWfHeadlessLabel",
+      settingsInputId: "inputWellfoundHeadless",
+      dotId: "wellfoundDot",
+      chipTextId: "wellfoundChipText",
+      loginBtnId: "btnWellfoundLogin",
+      saveBtnId: "btnWellfoundSave",
+      cancelBtnId: "btnWellfoundCancel",
+      instantDesc:
+        "Instant (0s): opens each Wellfound job one by one and applies with no extra delay. Optional hiring-manager notes are left blank.",
+    },
   };
 
   function showToast(msg, type = "info") {
@@ -41,9 +94,33 @@
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.error || data.message || `Request failed (${resp.status})`);
+      const err = new Error(data.error || data.message || `Request failed (${resp.status})`);
+      err.data = data;
+      err.status = resp.status;
+      throw err;
     }
     return data;
+  }
+
+  // --- Mode selection ---
+  function applyMode(mode, persist = true) {
+    const valid = mode === "wellfound" || mode === "both" ? mode : "naukri";
+    state.mode = valid;
+    document.querySelectorAll("#modeSelector .mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === valid);
+    });
+    const showNaukri = valid === "naukri" || valid === "both";
+    const showWellfound = valid === "wellfound" || valid === "both";
+    el("naukriUrlSection").classList.toggle("hidden", !showNaukri);
+    el("naukriConfigPanel").classList.toggle("hidden", !showNaukri);
+    el("wellfoundInfoBanner").classList.toggle("hidden", !showWellfound);
+    el("wellfoundConfigPanel").classList.toggle("hidden", !showWellfound);
+
+    if (persist) {
+      try {
+        window.localStorage.setItem(LS_MODE_KEY, valid);
+      } catch (_) {}
+    }
   }
 
   // --- localStorage helpers ---
@@ -94,23 +171,90 @@
     }
   }
 
-  function savePacingToLocalStorage() {
+  function savePacingToLocalStorage(platform) {
+    const cfg = PLATFORM_CONFIG[platform];
     try {
       window.localStorage.setItem(
-        LS_PACING_KEY,
+        cfg.lsKey,
         JSON.stringify({
-          preset: state.preset,
-          min: Math.max(0, Number(el("inputMinDelay").value) || 0),
-          max: Math.max(0, Number(el("inputMaxDelay").value) || 0),
-          dailyCap: Number(el("inputDailyCap").value) || 0,
-          maxPages: Number(el("inputMaxPages").value) || 0,
+          preset: state.presets[platform],
+          min: Math.max(0, Number(el(cfg.minId).value) || 0),
+          max: Math.max(0, Number(el(cfg.maxId).value) || 0),
+          dailyCap: Math.max(0, Number(el(cfg.dailyCapId).value) || 0),
+          maxPages: Math.max(0, Number(el(cfg.maxPagesId).value) || 0),
         })
       );
     } catch (_) {}
   }
 
+  function updatePacingDescription(platform) {
+    const cfg = PLATFORM_CONFIG[platform];
+    const desc = el(cfg.descId);
+    if (!desc) return;
+    const preset = state.presets[platform];
+    if (preset === "instant") {
+      desc.textContent = cfg.instantDesc;
+    } else if (preset === "fast") {
+      desc.textContent = `Fast (2–5s): waits 2–5s randomly between ${cfg.label} jobs.`;
+    } else if (preset === "safe") {
+      desc.textContent = `Safe (4–8s): waits 4–8s randomly between ${cfg.label} jobs.`;
+    } else {
+      const minD = Math.max(0, Number(el(cfg.minId).value) || 0);
+      const maxD = Math.max(minD, Number(el(cfg.maxId).value) || 0);
+      desc.textContent = `Custom (${minD}–${maxD}s): waits ${minD}–${maxD}s randomly between ${cfg.label} jobs.`;
+    }
+  }
+
+  function applyPreset(platform, preset, persist = true) {
+    const cfg = PLATFORM_CONFIG[platform];
+    state.presets[platform] = preset;
+    el(cfg.groupId)
+      .querySelectorAll(".seg-btn")
+      .forEach((b) => {
+        b.classList.toggle("active", b.dataset.preset === preset);
+      });
+
+    if (preset === "instant") {
+      el(cfg.minId).value = 0;
+      el(cfg.maxId).value = 0;
+      el(cfg.customWrapId).classList.add("hidden");
+    } else if (preset === "fast") {
+      el(cfg.minId).value = 2;
+      el(cfg.maxId).value = 5;
+      el(cfg.customWrapId).classList.add("hidden");
+    } else if (preset === "safe") {
+      el(cfg.minId).value = 4;
+      el(cfg.maxId).value = 8;
+      el(cfg.customWrapId).classList.add("hidden");
+    } else {
+      el(cfg.customWrapId).classList.remove("hidden");
+    }
+    updatePacingDescription(platform);
+    if (persist) savePacingToLocalStorage(platform);
+  }
+
+  function loadPlatformPacing(platform) {
+    const cfg = PLATFORM_CONFIG[platform];
+    try {
+      const pacing = JSON.parse(window.localStorage.getItem(cfg.lsKey) || "null");
+      if (!pacing) return;
+      const preset = pacing.preset || "instant";
+      applyPreset(platform, preset, false);
+      if (preset === "custom") {
+        if (pacing.min != null) el(cfg.minId).value = Math.max(0, Number(pacing.min) || 0);
+        if (pacing.max != null) el(cfg.maxId).value = Math.max(0, Number(pacing.max) || 0);
+        updatePacingDescription(platform);
+      }
+      if (pacing.dailyCap != null) el(cfg.dailyCapId).value = Math.max(0, Number(pacing.dailyCap) || 0);
+      if (pacing.maxPages != null) el(cfg.maxPagesId).value = Math.max(0, Number(pacing.maxPages) || 0);
+    } catch (_) {}
+  }
+
   function loadLocalPreferences() {
     try {
+      const savedMode = window.localStorage.getItem(LS_MODE_KEY) || "naukri";
+      applyMode(savedMode, false);
+
       const savedUrl = window.localStorage.getItem(LS_URL_KEY) || "";
       if (savedUrl) {
         el("inputNaukriUrl").value = savedUrl;
@@ -119,18 +263,8 @@
       const recent = JSON.parse(window.localStorage.getItem(LS_RECENT_URLS_KEY) || "[]");
       renderRecentUrls(recent);
 
-      const pacing = JSON.parse(window.localStorage.getItem(LS_PACING_KEY) || "null");
-      if (pacing) {
-        const preset = pacing.preset || "instant";
-        applyPreset(preset, false);
-        if (preset === "custom") {
-          if (pacing.min != null) el("inputMinDelay").value = Math.max(0, Number(pacing.min) || 0);
-          if (pacing.max != null) el("inputMaxDelay").value = Math.max(0, Number(pacing.max) || 0);
-          updatePacingDescription();
-        }
-        if (pacing.dailyCap != null) el("inputDailyCap").value = Math.max(0, Number(pacing.dailyCap) || 0);
-        if (pacing.maxPages != null) el("inputMaxPages").value = Math.max(0, Number(pacing.maxPages) || 0);
-      }
+      loadPlatformPacing("naukri");
+      loadPlatformPacing("wellfound");
 
       const savedResume = JSON.parse(window.localStorage.getItem(LS_RESUME_KEY) || "null");
       if (savedResume && savedResume.parsed) {
@@ -140,44 +274,53 @@
     } catch (_) {}
   }
 
-  function updatePacingDescription() {
-    const desc = el("pacingDescription");
-    if (!desc) return;
-    if (state.preset === "instant") {
-      desc.textContent = "Instant (0s): opens each job one by one, waits for it to load, and applies with no extra delay between jobs.";
-    } else if (state.preset === "fast") {
-      desc.textContent = "Fast (2–5s): waits 2–5s randomly between jobs after each one finishes.";
-    } else if (state.preset === "safe") {
-      desc.textContent = "Safe (4–8s): waits 4–8s randomly between jobs after each one finishes.";
-    } else {
-      const minD = Math.max(0, Number(el("inputMinDelay").value) || 0);
-      const maxD = Math.max(minD, Number(el("inputMaxDelay").value) || 0);
-      desc.textContent = `Custom (${minD}–${maxD}s): waits ${minD}–${maxD}s randomly between jobs after each one finishes.`;
-    }
+  function buildPlatformPayload(platform) {
+    const cfg = PLATFORM_CONFIG[platform];
+    const minDelay = Math.max(0, Number(el(cfg.minId).value) || 0);
+    const maxDelay = Math.max(minDelay, Number(el(cfg.maxId).value) || 0);
+    el(cfg.minId).value = minDelay;
+    el(cfg.maxId).value = maxDelay;
+    return {
+      min_delay_seconds: minDelay,
+      max_delay_seconds: maxDelay,
+      max_applications_per_day: Math.max(0, Number(el(cfg.dailyCapId).value) || 0),
+      max_pages: Math.max(0, Number(el(cfg.maxPagesId).value) || 0),
+      headless: Boolean(el(cfg.toggleId).checked),
+    };
   }
 
-  function applyPreset(preset, persist = true) {
-    state.preset = preset;
-    document.querySelectorAll(".seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.preset === preset);
-    });
-    if (preset === "instant") {
-      el("inputMinDelay").value = 0;
-      el("inputMaxDelay").value = 0;
-      el("customDelayInputs").classList.add("hidden");
-    } else if (preset === "fast") {
-      el("inputMinDelay").value = 2;
-      el("inputMaxDelay").value = 5;
-      el("customDelayInputs").classList.add("hidden");
-    } else if (preset === "safe") {
-      el("inputMinDelay").value = 4;
-      el("inputMaxDelay").value = 8;
-      el("customDelayInputs").classList.add("hidden");
-    } else {
-      el("customDelayInputs").classList.remove("hidden");
+  // --- Pending auto-start UX ---
+  function renderPendingBanner() {
+    const banner = el("pendingLoginBanner");
+    const txt = el("pendingLoginText");
+    if (!state.pendingStart || !state.pendingStart.queue.length) {
+      banner.classList.add("hidden");
+      return;
     }
-    updatePacingDescription();
-    if (persist) savePacingToLocalStorage();
+    const nextPlatform = state.pendingStart.queue[0];
+    const label = PLATFORM_CONFIG[nextPlatform].label;
+    const more = state.pendingStart.queue.length > 1;
+    txt.textContent = more
+      ? `First-time login required: sign in to ${label} in the Chromium window, then click "Save Session & Next".`
+      : `First-time login required: sign in to ${label} in the Chromium window, then click "Save Session & Start".`;
+    banner.classList.remove("hidden");
+  }
+
+  async function startLoginForPlatform(platform) {
+    const res = await api(`/api/${platform}/login/start`, { method: "POST", body: "{}" });
+    showToast(res.message, "info");
+    await refreshState();
+  }
+
+  async function executeStartPayload(payload) {
+    const res = await api("/api/run/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.pendingStart = null;
+    renderPendingBanner();
+    showToast(res.message, "success");
+    await refreshState();
   }
 
   // --- Rendering ---
@@ -211,64 +354,82 @@
     }
   }
 
-  function renderNaukriStatus(naukri) {
-    const dot = el("naukriDot");
-    const txt = el("naukriChipText");
-    const btnLogin = el("btnNaukriLogin");
-    const btnSave = el("btnNaukriSave");
-    const btnCancel = el("btnNaukriCancel");
+  function renderPlatformStatus(platform, statusObj) {
+    if (!statusObj) return;
+    const cfg = PLATFORM_CONFIG[platform];
+    const dot = el(cfg.dotId);
+    const txt = el(cfg.chipTextId);
+    const btnLogin = el(cfg.loginBtnId);
+    const btnSave = el(cfg.saveBtnId);
+    const btnCancel = el(cfg.cancelBtnId);
 
     const activeLogin =
-      naukri.login_status === "launching" ||
-      naukri.login_status === "awaiting_login" ||
-      naukri.login_status === "saving";
+      statusObj.login_status === "launching" ||
+      statusObj.login_status === "awaiting_login" ||
+      statusObj.login_status === "saving";
+
+    const isPending =
+      state.pendingStart &&
+      state.pendingStart.queue.length > 0 &&
+      state.pendingStart.queue[0] === platform;
 
     if (activeLogin) {
       dot.className = "dot amber";
-      txt.textContent = naukri.login_message || "Finish sign-in in Chromium…";
+      txt.textContent = statusObj.login_message || `Finish ${cfg.label} sign-in…`;
       btnLogin.classList.add("hidden");
+      btnSave.textContent = isPending
+        ? state.pendingStart.queue.length > 1
+          ? "Save Session & Next"
+          : "Save Session & Start"
+        : "Save Session";
       btnSave.classList.remove("hidden");
       btnCancel.classList.remove("hidden");
-    } else if (naukri.auth_exists) {
+    } else if (statusObj.auth_exists) {
       dot.className = "dot green";
-      txt.textContent = `Naukri Connected (${naukri.cookie_count || 0} cookies)`;
-      btnLogin.textContent = "Re-sign in";
+      txt.textContent = `${cfg.label} Connected (${statusObj.cookie_count || 0})`;
+      btnLogin.textContent = `Re-sign in`;
       btnLogin.classList.remove("hidden");
       btnSave.classList.add("hidden");
       btnCancel.classList.add("hidden");
     } else {
       dot.className = "dot red";
-      txt.textContent = "Naukri Not Signed In";
-      btnLogin.textContent = "Sign in to Naukri";
+      txt.textContent = `${cfg.label} Signed Out`;
+      btnLogin.textContent = `Sign in to ${cfg.label}`;
       btnLogin.classList.remove("hidden");
       btnSave.classList.add("hidden");
       btnCancel.classList.add("hidden");
     }
   }
 
-  function syncHeadlessUI(isHeadless) {
+  function syncHeadlessUI(platform, isHeadless) {
+    const cfg = PLATFORM_CONFIG[platform];
     const enabled = Boolean(isHeadless);
-    const toggle = el("toggleHeadless");
-    const settingsInput = el("inputHeadless");
-    const label = el("toggleHeadlessLabel");
+    const toggle = el(cfg.toggleId);
+    const settingsInput = el(cfg.settingsInputId);
+    const label = el(cfg.toggleLabelId);
     if (toggle) toggle.checked = enabled;
     if (settingsInput) settingsInput.checked = enabled;
     if (label) label.textContent = enabled ? "Headless" : "Visible";
   }
 
-  async function persistHeadlessSetting(isHeadless) {
+  async function persistHeadlessSetting(platform, isHeadless) {
+    const cfg = PLATFORM_CONFIG[platform];
     const enabled = Boolean(isHeadless);
     state.savingHeadless = true;
-    syncHeadlessUI(enabled);
+    syncHeadlessUI(platform, enabled);
+    const body =
+      platform === "wellfound"
+        ? { wellfound_headless: enabled }
+        : { naukri_headless: enabled, headless: enabled };
     try {
       await api("/api/settings", {
         method: "PUT",
-        body: JSON.stringify({ headless: enabled }),
+        body: JSON.stringify(body),
       });
       showToast(
         enabled
-          ? "Headless mode enabled (browser runs hidden)."
-          : "Visible browser mode enabled (safer against Naukri blocks).",
+          ? `${cfg.label} headless mode enabled (browser runs hidden).`
+          : `${cfg.label} visible browser mode enabled (safer against blocks).`,
         "info"
       );
     } catch (err) {
@@ -285,8 +446,13 @@
     if (!el("inputGeminiModel").matches(":focus")) {
       el("inputGeminiModel").value = env.gemini_model || "gemini-3.5-flash-lite";
     }
-    if (!state.savingHeadless && !el("inputHeadless").matches(":focus") && !el("toggleHeadless").matches(":focus")) {
-      syncHeadlessUI(env.headless);
+    if (!state.savingHeadless) {
+      if (!el("inputHeadless").matches(":focus") && !el("toggleHeadless").matches(":focus")) {
+        syncHeadlessUI("naukri", env.naukri_headless ?? env.headless);
+      }
+      if (!el("inputWellfoundHeadless").matches(":focus") && !el("toggleWfHeadless").matches(":focus")) {
+        syncHeadlessUI("wellfound", env.wellfound_headless ?? false);
+      }
     }
   }
 
@@ -295,6 +461,7 @@
     const stopBtn = el("btnStopRun");
     const strip = el("liveRunStrip");
     const spinner = el("liveSpinner");
+    const badge = el("livePlatformBadge");
     const msg = el("liveMessage");
     const countdown = el("liveCountdown");
     const track = el("liveProgressTrack");
@@ -306,6 +473,12 @@
       stopBtn.disabled = run.phase === "stopping";
       strip.classList.remove("hidden");
       spinner.classList.remove("hidden");
+      if (run.active_platform === "naukri" || run.active_platform === "wellfound") {
+        badge.textContent = run.active_platform.toUpperCase();
+        badge.className = `badge ${run.active_platform === "wellfound" ? "badge-wellfound" : "badge-naukri"}`;
+      } else {
+        badge.className = "badge hidden";
+      }
       msg.textContent = run.message || "Running…";
 
       if (typeof run.countdown_seconds === "number" && run.countdown_seconds > 0) {
@@ -328,6 +501,7 @@
       state.maxWaitObserved = 0;
       startBtn.classList.remove("hidden");
       stopBtn.classList.add("hidden");
+      badge.className = "badge hidden";
       if (run.phase && run.phase !== "idle" && run.message) {
         strip.classList.remove("hidden");
         spinner.classList.add("hidden");
@@ -338,6 +512,14 @@
         strip.classList.add("hidden");
       }
     }
+  }
+
+  function platformBadge(platform) {
+    const norm = (platform || "naukri").toLowerCase();
+    if (norm === "wellfound") {
+      return '<span class="badge badge-wellfound">WELLFOUND</span>';
+    }
+    return '<span class="badge badge-naukri">NAUKRI</span>';
   }
 
   function statusBadge(status) {
@@ -359,7 +541,9 @@
 
   function renderJobs(data) {
     const counts = data.counts || {};
-    el("statApplied24h").textContent = data.applied_24h ?? 0;
+    const byPlatform = data.applied_24h_by_platform || {};
+    el("statNaukri24h").textContent = byPlatform.naukri ?? 0;
+    el("statWellfound24h").textContent = byPlatform.wellfound ?? 0;
     el("statApplied").textContent = counts.APPLIED ?? 0;
     el("statExternal").textContent = counts.SKIPPED_EXTERNAL ?? 0;
     el("statAlready").textContent = counts.ALREADY_APPLIED ?? 0;
@@ -369,24 +553,25 @@
     const jobs = data.jobs || [];
     if (!jobs.length) {
       listEl.innerHTML =
-        '<div class="empty-state">No matching jobs recorded yet. Enter a Naukri URL above and click Start Applying.</div>';
+        '<div class="empty-state">No matching jobs recorded yet. Select a platform above and click Start Applying.</div>';
       return;
     }
 
     const openQaIds = new Set(
       Array.from(listEl.querySelectorAll("details.qa-details[open]")).map(
-        (node) => node.dataset.jobId
+        (node) => node.dataset.jobKey
       )
     );
 
     listEl.innerHTML = jobs
       .map((job) => {
+        const jobKey = `${job.platform || "naukri"}:${job.job_id}`;
         const metaParts = [job.company, job.location, job.salary].filter(Boolean).map(escapeHtml);
         const qaItems = Array.isArray(job.qa) ? job.qa : [];
-        const isOpen = openQaIds.has(String(job.job_id));
+        const isOpen = openQaIds.has(jobKey);
         const qaHtml = qaItems.length
-          ? `<details class="qa-details" data-job-id="${escapeHtml(job.job_id)}"${isOpen ? " open" : ""}>
-              <summary>Gemini answered ${qaItems.length} sidepanel question(s)</summary>
+          ? `<details class="qa-details" data-job-key="${escapeHtml(jobKey)}"${isOpen ? " open" : ""}>
+              <summary>Gemini answered ${qaItems.length} application question(s)</summary>
               <div class="qa-list">
                 ${qaItems
                   .map(
@@ -413,7 +598,10 @@
                 <a class="job-title" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(job.title)}</a>
                 <div class="job-meta">${metaParts.join(" · ")}</div>
               </div>
-              ${statusBadge(job.status)}
+              <div class="job-badges">
+                ${platformBadge(job.platform)}
+                ${statusBadge(job.status)}
+              </div>
             </div>
             ${job.detail ? `<div class="job-detail">${escapeHtml(job.detail)}</div>` : ""}
             ${qaHtml}
@@ -427,16 +615,18 @@
     try {
       const qs = new URLSearchParams({
         status: state.statusFilter,
+        platform: state.platformFilter,
         q: state.searchQuery,
       });
       const data = await api(`/api/state?${qs.toString()}`);
       state.serverData = data;
-      renderNaukriStatus(data.naukri);
+      renderPlatformStatus("naukri", data.naukri);
+      renderPlatformStatus("wellfound", data.wellfound);
+      renderPendingBanner();
       renderEnvStatus(data.env);
       renderRunState(data.run);
       renderJobs(data);
 
-      // Sync resume between localStorage and server seamlessly
       if (data.resume && data.resume.parsed) {
         state.resume = data.resume;
         renderResume(data.resume);
@@ -444,7 +634,6 @@
           window.localStorage.setItem(LS_RESUME_KEY, JSON.stringify(data.resume));
         } catch (_) {}
       } else if (state.resume && state.resume.parsed) {
-        // Re-hydrate server from localStorage if server cache was cleared
         fetch("/api/resume/save", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -455,9 +644,7 @@
       if (state.logsOpen) {
         el("logsOutput").textContent = (data.logs || []).join("\n") || "No logs yet.";
       }
-    } catch (err) {
-      // Quietly avoid spamming toast during background polling
-    }
+    } catch (_) {}
   }
 
   // --- Resume Handling ---
@@ -510,42 +697,128 @@
   }
 
   // --- Event Wiring ---
+  function bindPlatformControls(platform) {
+    const cfg = PLATFORM_CONFIG[platform];
+
+    el(cfg.groupId)
+      .querySelectorAll(".seg-btn")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => applyPreset(platform, btn.dataset.preset));
+      });
+
+    [cfg.minId, cfg.maxId, cfg.dailyCapId, cfg.maxPagesId].forEach((id) => {
+      el(id).addEventListener("change", () => {
+        updatePacingDescription(platform);
+        savePacingToLocalStorage(platform);
+      });
+    });
+
+    el(cfg.toggleId).addEventListener("change", (e) => {
+      persistHeadlessSetting(platform, e.target.checked);
+    });
+
+    el(cfg.loginBtnId).addEventListener("click", async () => {
+      try {
+        await startLoginForPlatform(platform);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    el(cfg.saveBtnId).addEventListener("click", async () => {
+      try {
+        const res = await api(`/api/${platform}/login/save`, { method: "POST", body: "{}" });
+        showToast(res.message, "success");
+
+        if (state.pendingStart && state.pendingStart.queue[0] === platform) {
+          state.pendingStart.queue.shift();
+          renderPendingBanner();
+          if (state.pendingStart.queue.length > 0) {
+            const nextPlatform = state.pendingStart.queue[0];
+            await startLoginForPlatform(nextPlatform);
+          } else {
+            const queuedPayload = state.pendingStart.payload;
+            await executeStartPayload(queuedPayload);
+          }
+          return;
+        }
+        await refreshState();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    el(cfg.cancelBtnId).addEventListener("click", async () => {
+      try {
+        const res = await api(`/api/${platform}/login/cancel`, { method: "POST", body: "{}" });
+        if (state.pendingStart && state.pendingStart.queue[0] === platform) {
+          state.pendingStart = null;
+          renderPendingBanner();
+        }
+        showToast(res.message, "info");
+        await refreshState();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
   function bindEvents() {
+    document.querySelectorAll("#modeSelector .mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyMode(btn.dataset.mode));
+    });
+
     const urlInput = el("inputNaukriUrl");
     urlInput.addEventListener("input", () => saveUrlToLocalStorage(urlInput.value));
 
+    bindPlatformControls("naukri");
+    bindPlatformControls("wellfound");
+
     el("launchForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const mode = state.mode;
+      const includeNaukri = mode === "naukri" || mode === "both";
       const naukriUrl = urlInput.value.trim();
-      if (!naukriUrl) {
+
+      if (includeNaukri && !naukriUrl) {
         showToast("Enter your Naukri job search URL first.", "error");
         return;
       }
-      saveUrlToLocalStorage(naukriUrl);
-      pushRecentUrl(naukriUrl);
-      savePacingToLocalStorage();
 
-      const minDelay = Math.max(0, Number(el("inputMinDelay").value) || 0);
-      const maxDelay = Math.max(minDelay, Number(el("inputMaxDelay").value) || 0);
-      el("inputMinDelay").value = minDelay;
-      el("inputMaxDelay").value = maxDelay;
+      if (includeNaukri) {
+        saveUrlToLocalStorage(naukriUrl);
+        pushRecentUrl(naukriUrl);
+      }
+      savePacingToLocalStorage("naukri");
+      savePacingToLocalStorage("wellfound");
+
+      const naukriPayload = buildPlatformPayload("naukri");
+      const wellfoundPayload = buildPlatformPayload("wellfound");
+
+      const payload = {
+        mode,
+        naukri_url: includeNaukri ? naukriUrl : "",
+        resume: state.resume ? state.resume.parsed : null,
+        naukri: naukriPayload,
+        wellfound: wellfoundPayload,
+      };
 
       try {
-        const res = await api("/api/run/start", {
-          method: "POST",
-          body: JSON.stringify({
-            naukri_url: naukriUrl,
-            resume: state.resume ? state.resume.parsed : null,
-            min_delay_seconds: minDelay,
-            max_delay_seconds: maxDelay,
-            max_applications_per_day: Math.max(0, Number(el("inputDailyCap").value) || 0),
-            max_pages: Math.max(0, Number(el("inputMaxPages").value) || 0),
-            headless: Boolean(el("toggleHeadless").checked),
-          }),
-        });
-        showToast(res.message, "success");
-        await refreshState();
+        await executeStartPayload(payload);
       } catch (err) {
+        const missing = err.data && Array.isArray(err.data.missing_platforms) ? err.data.missing_platforms : [];
+        if (missing.length > 0) {
+          state.pendingStart = { payload, queue: missing.slice() };
+          renderPendingBanner();
+          try {
+            await startLoginForPlatform(missing[0]);
+          } catch (loginErr) {
+            state.pendingStart = null;
+            renderPendingBanner();
+            showToast(loginErr.message, "error");
+          }
+          return;
+        }
         showToast(err.message, "error");
       }
     });
@@ -560,21 +833,6 @@
       }
     });
 
-    document.querySelectorAll(".seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
-    });
-
-    ["inputMinDelay", "inputMaxDelay", "inputDailyCap", "inputMaxPages"].forEach((id) => {
-      el(id).addEventListener("change", () => {
-        updatePacingDescription();
-        savePacingToLocalStorage();
-      });
-    });
-
-    el("toggleHeadless").addEventListener("change", (e) => {
-      persistHeadlessSetting(e.target.checked);
-    });
-
     // Settings drawer
     el("btnToggleSettings").addEventListener("click", () => {
       el("settingsDrawer").classList.toggle("hidden");
@@ -585,50 +843,23 @@
 
     el("settingsForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const nkHeadless = el("inputHeadless").checked;
+      const wfHeadless = el("inputWellfoundHeadless").checked;
       try {
         const res = await api("/api/settings", {
           method: "PUT",
           body: JSON.stringify({
             gemini_api_key: el("inputGeminiKey").value,
             gemini_model: el("inputGeminiModel").value,
-            headless: el("inputHeadless").checked,
+            naukri_headless: nkHeadless,
+            wellfound_headless: wfHeadless,
           }),
         });
         el("inputGeminiKey").value = "";
-        syncHeadlessUI(el("inputHeadless").checked);
+        syncHeadlessUI("naukri", nkHeadless);
+        syncHeadlessUI("wellfound", wfHeadless);
         showToast(res.message, "success");
         el("settingsDrawer").classList.add("hidden");
-        await refreshState();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    // Naukri login buttons
-    el("btnNaukriLogin").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/naukri/login/start", { method: "POST", body: "{}" });
-        showToast(res.message, "info");
-        await refreshState();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    el("btnNaukriSave").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/naukri/login/save", { method: "POST", body: "{}" });
-        showToast(res.message, "success");
-        await refreshState();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    el("btnNaukriCancel").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/naukri/login/cancel", { method: "POST", body: "{}" });
-        showToast(res.message, "info");
         await refreshState();
       } catch (err) {
         showToast(err.message, "error");
@@ -690,7 +921,17 @@
       showToast("Resume cleared.", "info");
     });
 
-    // History filter & search
+    // History platform & status filters
+    el("platformFilterPills").addEventListener("click", (e) => {
+      const btn = e.target.closest(".pill");
+      if (!btn) return;
+      state.platformFilter = btn.dataset.platform || "ALL";
+      document.querySelectorAll("#platformFilterPills .pill").forEach((p) => {
+        p.classList.toggle("active", p === btn);
+      });
+      refreshState();
+    });
+
     el("filterPills").addEventListener("click", (e) => {
       const btn = e.target.closest(".pill");
       if (!btn) return;
@@ -709,8 +950,9 @@
     });
 
     el("btnClearHistory").addEventListener("click", async () => {
+      const qs = state.platformFilter !== "ALL" ? `?platform=${encodeURIComponent(state.platformFilter)}` : "";
       try {
-        const res = await api("/api/jobs", { method: "DELETE" });
+        const res = await api(`/api/jobs${qs}`, { method: "DELETE" });
         showToast(res.message, "info");
         await refreshState();
       } catch (err) {

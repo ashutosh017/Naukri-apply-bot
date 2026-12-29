@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Naukri Auto-Apply</title>
+    <title>Auto-Apply Bot · Naukri &amp; Wellfound</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -11,24 +11,37 @@
       <header class="topbar">
         <div class="brand">
           <div>
-            <h1>Naukri Auto-Apply</h1>
-            <p class="subtitle">Internal applications &amp; screening Q&amp;A</p>
+            <h1>Auto-Apply Bot</h1>
+            <p class="subtitle">Naukri &amp; Wellfound · Screening Q&amp;A &amp; session manager</p>
           </div>
         </div>
 
         <div class="topbar-actions">
-          <div id="naukriStatusChip" class="status-chip">
-            <span class="dot" id="naukriDot"></span>
-            <span id="naukriChipText">Checking Naukri…</span>
+          <div class="session-group">
+            <div id="naukriStatusChip" class="status-chip">
+              <span class="dot" id="naukriDot"></span>
+              <span id="naukriChipText">Checking Naukri…</span>
+            </div>
+            <div id="naukriButtons" class="btn-group">
+              <button id="btnNaukriLogin" type="button" class="btn btn-secondary btn-sm">Sign in to Naukri</button>
+              <button id="btnNaukriSave" type="button" class="btn btn-accent btn-sm hidden">Save Session</button>
+              <button id="btnNaukriCancel" type="button" class="btn btn-ghost btn-sm hidden">Cancel</button>
+            </div>
           </div>
 
-          <div id="naukriButtons" class="btn-group">
-            <button id="btnNaukriLogin" type="button" class="btn btn-secondary">Sign in to Naukri</button>
-            <button id="btnNaukriSave" type="button" class="btn btn-accent hidden">Save Session</button>
-            <button id="btnNaukriCancel" type="button" class="btn btn-ghost hidden">Cancel</button>
+          <div class="session-group">
+            <div id="wellfoundStatusChip" class="status-chip">
+              <span class="dot" id="wellfoundDot"></span>
+              <span id="wellfoundChipText">Checking Wellfound…</span>
+            </div>
+            <div id="wellfoundButtons" class="btn-group">
+              <button id="btnWellfoundLogin" type="button" class="btn btn-secondary btn-sm">Sign in to Wellfound</button>
+              <button id="btnWellfoundSave" type="button" class="btn btn-accent btn-sm hidden">Save Session</button>
+              <button id="btnWellfoundCancel" type="button" class="btn btn-ghost btn-sm hidden">Cancel</button>
+            </div>
           </div>
 
-          <button id="btnToggleSettings" type="button" class="btn btn-secondary">
+          <button id="btnToggleSettings" type="button" class="btn btn-secondary btn-sm">
             <span class="dot" id="geminiDot"></span>
             <span id="geminiBtnText">Gemini Settings</span>
           </button>
@@ -56,7 +69,11 @@
           </label>
           <label class="field checkbox-field">
             <input id="inputHeadless" type="checkbox" />
-            <span>Run browser hidden (headless). Leave unchecked — Naukri WAF often blocks headless browsers.</span>
+            <span>Run Naukri browser hidden (headless). Leave unchecked — Naukri WAF often blocks headless browsers.</span>
+          </label>
+          <label class="field checkbox-field">
+            <input id="inputWellfoundHeadless" type="checkbox" />
+            <span>Run Wellfound browser hidden (headless). Leave unchecked — Wellfound bot checks often block headless browsers.</span>
           </label>
           <div class="settings-actions">
             <button type="submit" class="btn btn-primary">Save Settings</button>
@@ -71,91 +88,173 @@
         <section class="card launch-card">
           <div class="card-head">
             <div>
-              <h2>Search URL</h2>
+              <h2>Run Configuration</h2>
               <p class="card-desc">
-                Paste a Naukri search link. External company-site jobs are skipped automatically.
+                Choose a platform to run. External company-site applications are skipped automatically.
               </p>
             </div>
             <span id="urlSavedBadge" class="badge badge-muted hidden">Saved</span>
           </div>
 
-          <form id="launchForm" class="launch-form">
-            <div class="url-row">
-              <input
-                id="inputNaukriUrl"
-                type="text"
-                inputmode="url"
-                required
-                placeholder="https://www.naukri.com/full-stack-developer-jobs?k=..."
-                aria-label="Naukri job search URL"
-              />
-              <button id="btnStartRun" type="submit" class="btn btn-primary btn-lg">
-                Start Applying
-              </button>
-              <button id="btnStopRun" type="button" class="btn btn-danger btn-lg hidden">
-                Stop Run
-              </button>
+          <form id="launchForm" class="launch-form" novalidate>
+            <div class="mode-row">
+              <div class="seg-group mode-selector" id="modeSelector" role="group" aria-label="Target platform">
+                <button type="button" class="seg-btn mode-btn active" data-mode="naukri">Naukri</button>
+                <button type="button" class="seg-btn mode-btn" data-mode="wellfound">Wellfound</button>
+                <button type="button" class="seg-btn mode-btn" data-mode="both">Both</button>
+              </div>
+              <div class="run-actions">
+                <button id="btnStartRun" type="submit" class="btn btn-primary btn-lg">
+                  Start Applying
+                </button>
+                <button id="btnStopRun" type="button" class="btn btn-danger btn-lg hidden">
+                  Stop Run
+                </button>
+              </div>
             </div>
 
-            <div id="recentUrlsWrap" class="recent-urls hidden">
-              <span class="muted">Recent:</span>
-              <div id="recentUrlsList" class="recent-chips"></div>
+            <div id="naukriUrlSection" class="platform-input-block">
+              <div class="url-row">
+                <input
+                  id="inputNaukriUrl"
+                  type="text"
+                  inputmode="url"
+                  placeholder="https://www.naukri.com/full-stack-developer-jobs?k=..."
+                  aria-label="Naukri job search URL"
+                />
+              </div>
+
+              <div id="recentUrlsWrap" class="recent-urls hidden">
+                <span class="muted">Recent:</span>
+                <div id="recentUrlsList" class="recent-chips"></div>
+              </div>
             </div>
 
-            <div class="pacing-bar">
-              <div class="pacing-group">
-                <span class="label-sm">Pacing</span>
-                <div class="seg-group" role="group" aria-label="Pacing preset">
-                  <button type="button" class="seg-btn active" data-preset="instant" title="0s delay between jobs">Instant (0s)</button>
-                  <button type="button" class="seg-btn" data-preset="fast" title="2–5s random delay between jobs">Fast (2–5s)</button>
-                  <button type="button" class="seg-btn" data-preset="safe" title="4–8s random delay between jobs">Safe (4–8s)</button>
-                  <button type="button" class="seg-btn" data-preset="custom" title="Set custom min/max delay">Custom</button>
+            <div id="wellfoundInfoBanner" class="info-note hidden">
+              <span class="badge badge-wellfound">WELLFOUND</span>
+              <span>No URL needed — opens your logged-in Wellfound jobs feed and respects your saved account filters.</span>
+            </div>
+
+            <div id="pendingLoginBanner" class="pending-banner hidden" role="status">
+              <span id="pendingLoginText"></span>
+            </div>
+
+            <!-- Per-platform pacing & limits -->
+            <div id="naukriConfigPanel" class="platform-panel">
+              <div class="panel-head">
+                <span class="badge badge-naukri">NAUKRI</span>
+                <span class="panel-title">Pacing &amp; Limits</span>
+              </div>
+              <div class="pacing-bar">
+                <div class="pacing-group">
+                  <span class="label-sm">Pacing</span>
+                  <div class="seg-group" id="naukriPresetGroup" role="group" aria-label="Naukri pacing preset">
+                    <button type="button" class="seg-btn active" data-platform="naukri" data-preset="instant">Instant (0s)</button>
+                    <button type="button" class="seg-btn" data-platform="naukri" data-preset="fast">Fast (2–5s)</button>
+                    <button type="button" class="seg-btn" data-platform="naukri" data-preset="safe">Safe (4–8s)</button>
+                    <button type="button" class="seg-btn" data-platform="naukri" data-preset="custom">Custom</button>
+                  </div>
                 </div>
-              </div>
 
-              <div id="customDelayInputs" class="custom-delays hidden">
-                <label class="mini-field">
-                  <span>Min (s)</span>
-                  <input id="inputMinDelay" type="number" min="0" max="180" step="1" value="0" />
+                <div id="customDelayInputs" class="custom-delays hidden">
+                  <label class="mini-field">
+                    <span>Min (s)</span>
+                    <input id="inputMinDelay" type="number" min="0" max="180" step="1" value="0" />
+                  </label>
+                  <label class="mini-field">
+                    <span>Max (s)</span>
+                    <input id="inputMaxDelay" type="number" min="0" max="240" step="1" value="0" />
+                  </label>
+                </div>
+
+                <label class="mini-field" title="Maximum Naukri applications in 24h (0 = unlimited)">
+                  <span>Daily Cap</span>
+                  <input id="inputDailyCap" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
                 </label>
-                <label class="mini-field">
-                  <span>Max (s)</span>
-                  <input id="inputMaxDelay" type="number" min="0" max="240" step="1" value="0" />
+
+                <label class="mini-field" title="Maximum Naukri search pages (0 = unlimited)">
+                  <span>Max Pages</span>
+                  <input id="inputMaxPages" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
+                </label>
+
+                <label
+                  class="toggle-field"
+                  title="Run Naukri Chromium hidden (headless). Keep off (Visible) to avoid bot blocks."
+                >
+                  <span class="label-sm">Browser Mode</span>
+                  <span class="toggle-control">
+                    <input id="toggleHeadless" type="checkbox" aria-label="Naukri headless browser mode" />
+                    <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                    <span id="toggleHeadlessLabel" class="toggle-text">Visible</span>
+                  </span>
                 </label>
               </div>
-
-              <label class="mini-field" title="Maximum applications in 24h (0 = unlimited)">
-                <span>Daily Cap</span>
-                <input id="inputDailyCap" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
-              </label>
-
-              <label class="mini-field" title="Maximum search pages to crawl (0 = unlimited)">
-                <span>Max Pages</span>
-                <input id="inputMaxPages" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
-              </label>
-
-              <label
-                class="toggle-field"
-                title="Run Chromium hidden (headless). Keep off (Visible) if Naukri WAF blocks headless browsers."
-              >
-                <span class="label-sm">Browser Mode</span>
-                <span class="toggle-control">
-                  <input id="toggleHeadless" type="checkbox" aria-label="Headless browser mode" />
-                  <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-                  <span id="toggleHeadlessLabel" class="toggle-text">Visible</span>
-                </span>
-              </label>
+              <p id="pacingDescription" class="safety-note">
+                Instant (0s): opens each Naukri job one by one and applies with no extra delay between jobs.
+              </p>
             </div>
-            <p id="pacingDescription" class="safety-note">
-              Instant (0s): opens each job one by one, waits for it to load, and applies with no extra delay between jobs.
-            </p>
+
+            <div id="wellfoundConfigPanel" class="platform-panel hidden">
+              <div class="panel-head">
+                <span class="badge badge-wellfound">WELLFOUND</span>
+                <span class="panel-title">Pacing &amp; Limits</span>
+              </div>
+              <div class="pacing-bar">
+                <div class="pacing-group">
+                  <span class="label-sm">Pacing</span>
+                  <div class="seg-group" id="wellfoundPresetGroup" role="group" aria-label="Wellfound pacing preset">
+                    <button type="button" class="seg-btn active" data-platform="wellfound" data-preset="instant">Instant (0s)</button>
+                    <button type="button" class="seg-btn" data-platform="wellfound" data-preset="fast">Fast (2–5s)</button>
+                    <button type="button" class="seg-btn" data-platform="wellfound" data-preset="safe">Safe (4–8s)</button>
+                    <button type="button" class="seg-btn" data-platform="wellfound" data-preset="custom">Custom</button>
+                  </div>
+                </div>
+
+                <div id="wfCustomDelayInputs" class="custom-delays hidden">
+                  <label class="mini-field">
+                    <span>Min (s)</span>
+                    <input id="inputWfMinDelay" type="number" min="0" max="180" step="1" value="0" />
+                  </label>
+                  <label class="mini-field">
+                    <span>Max (s)</span>
+                    <input id="inputWfMaxDelay" type="number" min="0" max="240" step="1" value="0" />
+                  </label>
+                </div>
+
+                <label class="mini-field" title="Maximum Wellfound applications in 24h (0 = unlimited)">
+                  <span>Daily Cap</span>
+                  <input id="inputWfDailyCap" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
+                </label>
+
+                <label class="mini-field" title="Maximum scroll / Load more batches (0 = unlimited)">
+                  <span>Max Batches</span>
+                  <input id="inputWfMaxPages" type="number" min="0" step="1" value="0" placeholder="0 = ∞" />
+                </label>
+
+                <label
+                  class="toggle-field"
+                  title="Run Wellfound Chromium hidden (headless). Strongly recommended to keep Visible."
+                >
+                  <span class="label-sm">Browser Mode</span>
+                  <span class="toggle-control">
+                    <input id="toggleWfHeadless" type="checkbox" aria-label="Wellfound headless browser mode" />
+                    <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                    <span id="toggleWfHeadlessLabel" class="toggle-text">Visible</span>
+                  </span>
+                </label>
+              </div>
+              <p id="wfPacingDescription" class="safety-note">
+                Instant (0s): opens each Wellfound job one by one and applies with no extra delay. Optional hiring-manager notes are left blank.
+              </p>
+            </div>
           </form>
 
-          <!-- Live Run Strip -->
+          <!-- Unified Live Run Strip -->
           <div id="liveRunStrip" class="live-strip hidden">
             <div class="live-top">
               <div class="live-title">
                 <span id="liveSpinner" class="spinner"></span>
+                <span id="livePlatformBadge" class="badge hidden"></span>
                 <span id="liveMessage">Preparing browser…</span>
               </div>
               <span id="liveCountdown" class="mono live-timer"></span>
@@ -166,13 +265,13 @@
           </div>
         </section>
 
-        <!-- Resume Section -->
+        <!-- Shared Resume Section -->
         <section class="card resume-card">
           <div class="card-head">
             <div>
               <h2>Resume</h2>
               <p class="card-desc">
-                Parsed once with Gemini to answer screening questions.
+                Shared across Naukri &amp; Wellfound. Parsed once with Gemini.
               </p>
             </div>
             <div class="btn-group">
@@ -226,10 +325,14 @@
 
       <!-- Stats & Job History -->
       <section class="card history-card">
-        <div class="stats-row">
+        <div class="stats-row stats-row-6">
           <div class="stat-box">
-            <span class="stat-label">Applied (24h)</span>
-            <strong id="statApplied24h" class="stat-val accent-green">0</strong>
+            <span class="stat-label">Naukri (24h)</span>
+            <strong id="statNaukri24h" class="stat-val accent-green">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Wellfound (24h)</span>
+            <strong id="statWellfound24h" class="stat-val accent-blue">0</strong>
           </div>
           <div class="stat-box">
             <span class="stat-label">Total Applied</span>
@@ -250,12 +353,20 @@
         </div>
 
         <div class="toolbar">
-          <div class="filter-pills" id="filterPills" role="tablist">
-            <button type="button" class="pill active" data-status="ALL">All</button>
-            <button type="button" class="pill" data-status="APPLIED">Applied</button>
-            <button type="button" class="pill" data-status="SKIPPED_EXTERNAL">External</button>
-            <button type="button" class="pill" data-status="ALREADY_APPLIED">Already Applied</button>
-            <button type="button" class="pill" data-status="FAILED">Failed</button>
+          <div class="toolbar-filters">
+            <div class="filter-pills" id="platformFilterPills" role="tablist" aria-label="Filter by platform">
+              <button type="button" class="pill active" data-platform="ALL">All Sites</button>
+              <button type="button" class="pill" data-platform="naukri">Naukri</button>
+              <button type="button" class="pill" data-platform="wellfound">Wellfound</button>
+            </div>
+
+            <div class="filter-pills" id="filterPills" role="tablist" aria-label="Filter by status">
+              <button type="button" class="pill active" data-status="ALL">All</button>
+              <button type="button" class="pill" data-status="APPLIED">Applied</button>
+              <button type="button" class="pill" data-status="SKIPPED_EXTERNAL">External</button>
+              <button type="button" class="pill" data-status="ALREADY_APPLIED">Already Applied</button>
+              <button type="button" class="pill" data-status="FAILED">Failed</button>
+            </div>
           </div>
 
           <div class="toolbar-right">

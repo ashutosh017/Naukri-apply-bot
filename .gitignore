@@ -16,3 +16,5 @@ venv/
 # Runtime state (cookies, SQLite DB, resume cache, logs)
 state/*
 !state/.gitkeep
+
+x.ts

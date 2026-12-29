@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import logging
-import queue
 import random
 import re
 import threading
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
@@ -22,6 +20,22 @@ from playwright.sync_api import (
 )
 
 from src import gemini_ai
+from src.bot_common import (
+    DEFAULT_USER_AGENT,
+    DEFAULT_VIEWPORT,
+    MIN_SAFE_DELAY_FLOOR,
+    AnswerFn,
+    JobCard,
+    PlatformLoginManager,
+    RunStats,
+    SafetyPacing,
+    StatusCallback,
+    detect_access_block,
+    first_text as _first_text,
+    human_delay,
+    interruptible_sleep,
+    is_element_actionable,
+)
 from src.gemini_ai import ParsedResume, ScreeningDecision
 from src.store import JobStore
 
@@ -30,14 +44,7 @@ logger = logging.getLogger(__name__)
 NAUKRI_BASE_URL = "https://www.naukri.com"
 NAUKRI_HOMEPAGE_URL = "https://www.naukri.com/mnjuser/homepage"
 NAUKRI_LOGIN_URL = "https://www.naukri.com/nlogin/login"
-DEFAULT_VIEWPORT = {"width": 1366, "height": 768}
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
 
-MIN_SAFE_DELAY_FLOOR = 2.0
 MAX_CHATBOT_TURNS = 12
 
 CARD_CONTAINER_SELECTOR = (
@@ -123,12 +130,6 @@ NEXT_PAGE_SELECTORS = (
 _MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\((https?://[^)\s]+)\)$")
 _JOB_ID_FROM_URL_RE = re.compile(r"-(\d{6,})(?:\?|$|/)")
 
-AnswerFn = Callable[
-    [str, list[str] | None, str, dict[str, Any], list[dict[str, str]]],
-    ScreeningDecision,
-]
-StatusCallback = Callable[[dict[str, Any]], None]
-
 
 def normalize_naukri_url(raw_url: str) -> str:
     """Validate and normalize a Naukri search/listing URL."""
@@ -166,49 +167,6 @@ def is_external_url(url: str) -> bool:
     return not (host == "naukri.com" or host.endswith(".naukri.com"))
 
 
-def _first_text(root: Locator | Page, selectors: tuple[str, ...], default: str = "") -> str:
-    for selector in selectors:
-        try:
-            locs = root.locator(selector)
-            for idx in range(min(locs.count(), 4)):
-                text = locs.nth(idx).inner_text(timeout=1_500).strip()
-                if text:
-                    return text
-        except Exception:  # noqa: BLE001
-            continue
-    return default
-
-
-def detect_access_block(page: Page) -> str | None:
-    """Detect WAF / Akamai block, CAPTCHA, or rate-limiting responses."""
-    markers = (
-        "access denied",
-        "you don't have permission to access",
-        "errors.edgesuite.net",
-        "verify you are human",
-        "unusual traffic",
-        "too many requests",
-        "captcha",
-    )
-    try:
-        title = page.title().strip().lower()
-    except Exception:  # noqa: BLE001
-        title = ""
-    try:
-        body = page.locator("body").inner_text(timeout=2_000).lower()
-    except Exception:  # noqa: BLE001
-        body = ""
-
-    combined = f"{title}\n{body}"
-    for marker in markers:
-        if marker in combined:
-            return (
-                f"Naukri showed a protection screen ('{marker}'). "
-                "Stopping immediately to protect your account."
-            )
-    return None
-
-
 def is_login_redirect(page: Page) -> bool:
     url = (page.url or "").lower()
     if "nlogin" in url or "/login" in url:
@@ -222,86 +180,6 @@ def is_login_redirect(page: Page) -> bool:
     except Exception:  # noqa: BLE001
         pass
     return False
-
-
-@dataclass(slots=True)
-class SafetyPacing:
-    """Human-like delays and safety caps to keep the Naukri account safe."""
-
-    min_delay_seconds: float = 0.0
-    max_delay_seconds: float = 0.0
-    batch_pause_every: int = 10
-    batch_pause_min_seconds: float = 0.0
-    batch_pause_max_seconds: float = 0.0
-    max_applications_per_day: int = 0
-    max_pages: int = 0
-    headless: bool = False
-    enforce_safety_floor: bool = False
-
-    def normalized(self) -> SafetyPacing:
-        min_d = float(self.min_delay_seconds)
-        if self.enforce_safety_floor:
-            min_d = max(MIN_SAFE_DELAY_FLOOR, min_d)
-        else:
-            min_d = max(0.0, min_d)
-        max_d = max(min_d, float(self.max_delay_seconds))
-        daily_cap = max(0, int(self.max_applications_per_day))
-        pages_cap = max(0, int(self.max_pages))
-        batch_every = max(1, int(self.batch_pause_every))
-        b_min = max(0.0, float(self.batch_pause_min_seconds))
-        b_max = max(b_min, float(self.batch_pause_max_seconds))
-        return SafetyPacing(
-            min_delay_seconds=min_d,
-            max_delay_seconds=max_d,
-            batch_pause_every=batch_every,
-            batch_pause_min_seconds=b_min,
-            batch_pause_max_seconds=b_max,
-            max_applications_per_day=daily_cap,
-            max_pages=pages_cap,
-            headless=bool(self.headless),
-            enforce_safety_floor=self.enforce_safety_floor,
-        )
-
-
-@dataclass(slots=True)
-class JobCard:
-    job_id: str
-    title: str
-    company: str
-    experience: str
-    salary: str
-    location: str
-    job_url: str
-
-
-@dataclass(slots=True)
-class RunStats:
-    pages_visited: int = 0
-    discovered: int = 0
-    skipped_seen: int = 0
-    applied: int = 0
-    already_applied: int = 0
-    skipped_external: int = 0
-    skipped_unavailable: int = 0
-    failed: int = 0
-    stopped_reason: str = ""
-    session_valid: bool = True
-    blocked: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "pages_visited": self.pages_visited,
-            "discovered": self.discovered,
-            "skipped_seen": self.skipped_seen,
-            "applied": self.applied,
-            "already_applied": self.already_applied,
-            "skipped_external": self.skipped_external,
-            "skipped_unavailable": self.skipped_unavailable,
-            "failed": self.failed,
-            "stopped_reason": self.stopped_reason,
-            "session_valid": self.session_valid,
-            "blocked": self.blocked,
-        }
 
 
 class NaukriApplyBot:
@@ -339,6 +217,7 @@ class NaukriApplyBot:
                 question=q,
                 options=opts,
                 field_type=ftype,
+                platform="naukri",
                 resume=self.resume,
                 job_meta=meta,
                 qa_history=hist,
@@ -354,33 +233,22 @@ class NaukriApplyBot:
                 pass
 
     def _interruptible_sleep(self, seconds: float, reason: str) -> bool:
-        """Sleep in 1s increments so UI shows countdown and Stop responds immediately."""
-        remaining = int(round(max(0.0, seconds)))
-        if remaining <= 0:
-            self._emit(countdown_seconds=None)
-            return not self.stop_event.is_set()
-
-        while remaining > 0:
-            if self.stop_event.is_set():
-                self._emit(countdown_seconds=None)
-                return False
-            self._emit(
-                phase="waiting",
-                message=f"{reason} ({remaining}s)",
-                countdown_seconds=remaining,
-            )
-            step = min(1.0, float(remaining))
-            self.sleep_fn(step)
-            remaining -= 1
-        self._emit(countdown_seconds=None)
-        return not self.stop_event.is_set()
+        return interruptible_sleep(
+            seconds,
+            reason,
+            stop_event=self.stop_event,
+            sleep_fn=self.sleep_fn,
+            emit_fn=self._emit,
+        )
 
     def _human_delay(self, label: str = "Safe human pacing before next job") -> bool:
-        delay = random.uniform(
-            self.pacing.min_delay_seconds,
-            self.pacing.max_delay_seconds,
+        return human_delay(
+            self.pacing,
+            label,
+            stop_event=self.stop_event,
+            sleep_fn=self.sleep_fn,
+            emit_fn=self._emit,
         )
-        return self._interruptible_sleep(delay, label)
 
     def run(self) -> RunStats:
         if not self.auth_file.exists():
@@ -455,7 +323,7 @@ class NaukriApplyBot:
                 stats.discovered += len(cards)
                 logger.info("Page %d: found %d job cards.", page_idx, len(cards))
 
-                applied_24h = self.store.count_applied_last_24h()
+                applied_24h = self.store.count_applied_last_24h(platform="naukri")
                 if (
                     self.pacing.max_applications_per_day > 0
                     and applied_24h >= self.pacing.max_applications_per_day
@@ -472,12 +340,12 @@ class NaukriApplyBot:
                         stats.stopped_reason = "Stopped by user."
                         break
 
-                    if card.job_id in seen_in_run or self.store.should_skip(card.job_id):
+                    if card.job_id in seen_in_run or self.store.should_skip(card.job_id, platform="naukri"):
                         stats.skipped_seen += 1
                         continue
                     seen_in_run.add(card.job_id)
 
-                    applied_24h = self.store.count_applied_last_24h()
+                    applied_24h = self.store.count_applied_last_24h(platform="naukri")
                     if (
                         self.pacing.max_applications_per_day > 0
                         and applied_24h >= self.pacing.max_applications_per_day
@@ -1280,31 +1148,7 @@ class NaukriApplyBot:
         return False
 
     def _is_element_actionable(self, loc: Locator) -> bool:
-        try:
-            if loc.count() == 0 or not loc.is_visible():
-                return False
-            return bool(
-                loc.evaluate(
-                    """(el) => {
-                        const style = window.getComputedStyle(el);
-                        if (
-                            style.display === 'none' ||
-                            style.visibility === 'hidden' ||
-                            style.pointerEvents === 'none'
-                        ) {
-                            return false;
-                        }
-                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
-                            return false;
-                        }
-                        return !el.closest(
-                            '.disabled, [disabled], [aria-disabled="true"], .visibility-hidden, .d-none'
-                        );
-                    }"""
-                )
-            )
-        except Exception:  # noqa: BLE001
-            return False
+        return is_element_actionable(loc)
 
     def _is_drawer_open(self, drawer: Locator) -> bool:
         try:
@@ -1876,169 +1720,14 @@ class NaukriApplyBot:
         )
 
 
-class NaukriLoginManager:
+class NaukriLoginManager(PlatformLoginManager):
     """Manages an interactive headed Chromium window for signing into Naukri.com."""
 
     def __init__(self, auth_path: Path) -> None:
-        self.auth_path = Path(auth_path).resolve()
-        self._lock = threading.Lock()
-        self._status = "idle"
-        self._message = ""
-        self._current_url = ""
-        self._cmd_queue: queue.Queue[str] | None = None
-        self._result_queue: queue.Queue[tuple[bool, str]] | None = None
-        self._thread: threading.Thread | None = None
-
-    def start_login(self) -> tuple[bool, str]:
-        with self._lock:
-            if self._status in {"launching", "awaiting_login", "saving"}:
-                return False, "A Naukri login browser window is already open."
-            self._status = "launching"
-            self._message = "Opening Chromium at Naukri login..."
-            self._current_url = NAUKRI_LOGIN_URL
-            cmd_q: queue.Queue[str] = queue.Queue()
-            res_q: queue.Queue[tuple[bool, str]] = queue.Queue()
-            self._cmd_queue = cmd_q
-            self._result_queue = res_q
-            self._thread = threading.Thread(
-                target=self._run_browser,
-                args=(cmd_q, res_q),
-                daemon=True,
-            )
-            self._thread.start()
-
-        try:
-            return res_q.get(timeout=25.0)
-        except queue.Empty:
-            return False, "Timed out launching Chromium for Naukri login."
-
-    def save_session(self) -> tuple[bool, str]:
-        with self._lock:
-            if self._status != "awaiting_login" or not self._cmd_queue or not self._result_queue:
-                return False, "No active Naukri login window. Click 'Sign in to Naukri' first."
-            self._status = "saving"
-            cmd_q = self._cmd_queue
-            res_q = self._result_queue
-
-        cmd_q.put("save")
-        try:
-            return res_q.get(timeout=20.0)
-        except queue.Empty:
-            return False, "Timed out saving Naukri session."
-
-    def cancel_login(self) -> tuple[bool, str]:
-        with self._lock:
-            if self._status not in {"launching", "awaiting_login"} or not self._cmd_queue or not self._result_queue:
-                return False, "No active Naukri login window."
-            cmd_q = self._cmd_queue
-            res_q = self._result_queue
-
-        cmd_q.put("cancel")
-        try:
-            return res_q.get(timeout=10.0)
-        except queue.Empty:
-            return True, "Login window closed."
-
-    def _run_browser(
-        self,
-        cmd_q: queue.Queue[str],
-        res_q: queue.Queue[tuple[bool, str]],
-    ) -> None:
-        self.auth_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(
-                    headless=False,
-                    args=["--disable-blink-features=AutomationControlled"],
-                )
-                context = browser.new_context(viewport=DEFAULT_VIEWPORT, user_agent=DEFAULT_USER_AGENT)
-                page = context.new_page()
-                try:
-                    page.goto(NAUKRI_LOGIN_URL, wait_until="domcontentloaded", timeout=45_000)
-                    with self._lock:
-                        self._status = "awaiting_login"
-                        self._current_url = page.url
-                        self._message = "Sign in to Naukri in the browser window, then click 'Save Session'."
-                    res_q.put((True, self._message))
-
-                    while True:
-                        try:
-                            cmd = cmd_q.get(timeout=0.5)
-                        except queue.Empty:
-                            if page.is_closed():
-                                with self._lock:
-                                    self._status = "idle"
-                                    self._message = "Login window was closed before saving."
-                                return
-                            with self._lock:
-                                self._current_url = page.url
-                                if "mnjuser" in page.url.lower():
-                                    self._message = "Login detected! Click 'Save Session' to store cookies."
-                            continue
-
-                        if cmd == "save":
-                            current_url = page.url
-                            state = context.storage_state(path=str(self.auth_path))
-                            cookie_count = len(state.get("cookies", []))
-                            msg = f"Saved Naukri session ({cookie_count} cookies)."
-                            with self._lock:
-                                self._status = "idle"
-                                self._current_url = current_url
-                                self._message = msg
-                            res_q.put((True, msg))
-                            return
-
-                        if cmd == "cancel":
-                            with self._lock:
-                                self._status = "idle"
-                                self._message = "Naukri sign-in cancelled."
-                            res_q.put((True, "Naukri sign-in cancelled."))
-                            return
-                finally:
-                    for closer in (context.close, browser.close):
-                        try:
-                            closer()
-                        except Exception:  # noqa: BLE001
-                            pass
-        except Exception as exc:  # noqa: BLE001
-            err = f"Browser launch error: {exc}"
-            with self._lock:
-                self._status = "error"
-                self._message = err
-            try:
-                res_q.put_nowait((False, err))
-            except queue.Full:
-                pass
-
-    def shutdown(self) -> None:
-        with self._lock:
-            if self._cmd_queue is not None and self._status in {"launching", "awaiting_login"}:
-                self._cmd_queue.put("cancel")
-
-    def get_status(self) -> dict[str, Any]:
-        import json
-        from datetime import datetime, timezone
-
-        exists = self.auth_path.exists()
-        cookie_count = 0
-        updated_at: str | None = None
-        if exists:
-            try:
-                stat = self.auth_path.stat()
-                updated_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S UTC"
-                )
-                raw = json.loads(self.auth_path.read_text(encoding="utf-8"))
-                cookie_count = len(raw.get("cookies", []))
-            except Exception:  # noqa: BLE001
-                pass
-
-        with self._lock:
-            return {
-                "auth_exists": exists,
-                "cookie_count": cookie_count,
-                "updated_at": updated_at,
-                "login_status": self._status,
-                "login_message": self._message,
-                "current_url": self._current_url,
-            }
+        super().__init__(
+            platform="naukri",
+            platform_label="Naukri",
+            login_url=NAUKRI_LOGIN_URL,
+            auth_path=auth_path,
+            logged_in_check=lambda url: "mnjuser" in (url or "").lower(),
+        )
