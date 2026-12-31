@@ -1,73 +1,54 @@
 (() => {
-  const LS_URL_KEY = "naukri_apply_url";
-  const LS_RECENT_URLS_KEY = "naukri_recent_urls";
+  const LS_SELECTED_KEY = "apply_selected_platforms";
   const LS_RESUME_KEY = "naukri_resume_parsed";
-  const LS_PACING_KEY = "naukri_pacing";
-  const LS_WF_PACING_KEY = "wellfound_pacing";
-  const LS_MODE_KEY = "apply_run_mode";
+  const platformKey = (id, name) => `apply_${id}_${name}`;
+
+  // Keys from the two-platform version, read once so existing preferences carry over.
+  const LEGACY_MODE_KEY = "apply_run_mode";
+  const LEGACY_KEYS = {
+    apply_naukri_url: "naukri_apply_url",
+    apply_naukri_recent: "naukri_recent_urls",
+    apply_naukri_pacing: "naukri_pacing",
+    apply_wellfound_pacing: "wellfound_pacing",
+  };
+
+  const MAX_RESUME_BYTES = 10 * 1024 * 1024; // Keep in sync with MAX_RESUME_BYTES in server.py
+
+  const PRESETS = {
+    instant: { label: "Instant (0s)", min: 0, max: 0 },
+    fast: { label: "Fast (2–5s)", min: 2, max: 5 },
+    safe: { label: "Safe (4–8s)", min: 4, max: 8 },
+    custom: { label: "Custom" },
+  };
+
+  const SUGGESTED_QUESTIONS = [
+    "Current salary (CTC)",
+    "Expected salary (CTC)",
+    "Notice period",
+    "Current city",
+    "Preferred work locations",
+    "Willing to relocate",
+    "Work authorization / need visa sponsorship",
+    "LinkedIn profile URL",
+    "GitHub or portfolio URL",
+  ];
 
   const el = (id) => document.getElementById(id);
 
   const state = {
-    mode: "naukri",
+    platforms: [], // from /api/state, in run order
+    views: {}, // platform id -> elements of its section
+    presets: {},
     platformFilter: "ALL",
     statusFilter: "ALL",
     searchQuery: "",
-    presets: {
-      naukri: "instant",
-      wellfound: "instant",
-    },
     resume: null,
     serverData: null,
     maxWaitObserved: 0,
     logsOpen: false,
     savingHeadless: false,
-    pendingStart: null, // { payload, queue: ["naukri" | "wellfound"] }
-  };
-
-  const PLATFORM_CONFIG = {
-    naukri: {
-      label: "Naukri",
-      lsKey: LS_PACING_KEY,
-      groupId: "naukriPresetGroup",
-      customWrapId: "customDelayInputs",
-      minId: "inputMinDelay",
-      maxId: "inputMaxDelay",
-      dailyCapId: "inputDailyCap",
-      maxPagesId: "inputMaxPages",
-      descId: "pacingDescription",
-      toggleId: "toggleHeadless",
-      toggleLabelId: "toggleHeadlessLabel",
-      settingsInputId: "inputHeadless",
-      dotId: "naukriDot",
-      chipTextId: "naukriChipText",
-      loginBtnId: "btnNaukriLogin",
-      saveBtnId: "btnNaukriSave",
-      cancelBtnId: "btnNaukriCancel",
-      instantDesc:
-        "Instant (0s): opens each Naukri job one by one and applies with no extra delay between jobs.",
-    },
-    wellfound: {
-      label: "Wellfound",
-      lsKey: LS_WF_PACING_KEY,
-      groupId: "wellfoundPresetGroup",
-      customWrapId: "wfCustomDelayInputs",
-      minId: "inputWfMinDelay",
-      maxId: "inputWfMaxDelay",
-      dailyCapId: "inputWfDailyCap",
-      maxPagesId: "inputWfMaxPages",
-      descId: "wfPacingDescription",
-      toggleId: "toggleWfHeadless",
-      toggleLabelId: "toggleWfHeadlessLabel",
-      settingsInputId: "inputWellfoundHeadless",
-      dotId: "wellfoundDot",
-      chipTextId: "wellfoundChipText",
-      loginBtnId: "btnWellfoundLogin",
-      saveBtnId: "btnWellfoundSave",
-      cancelBtnId: "btnWellfoundCancel",
-      instantDesc:
-        "Instant (0s): opens each Wellfound job one by one and applies with no extra delay. Optional hiring-manager notes are left blank.",
-    },
+    answersLoaded: false,
+    pendingStart: null, // { payload, queue: [platform ids still to sign in] }
   };
 
   function showToast(msg, type = "info") {
@@ -102,228 +83,538 @@
     return data;
   }
 
-  // --- Mode selection ---
-  function applyMode(mode, persist = true) {
-    const valid = mode === "wellfound" || mode === "both" ? mode : "naukri";
-    state.mode = valid;
-    document.querySelectorAll("#modeSelector .mode-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mode === valid);
-    });
-    const showNaukri = valid === "naukri" || valid === "both";
-    const showWellfound = valid === "wellfound" || valid === "both";
-    el("naukriUrlSection").classList.toggle("hidden", !showNaukri);
-    el("naukriConfigPanel").classList.toggle("hidden", !showNaukri);
-    el("wellfoundInfoBanner").classList.toggle("hidden", !showWellfound);
-    el("wellfoundConfigPanel").classList.toggle("hidden", !showWellfound);
-
-    if (persist) {
-      try {
-        window.localStorage.setItem(LS_MODE_KEY, valid);
-      } catch (_) {}
+  function readStored(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key) ?? window.localStorage.getItem(LEGACY_KEYS[key] || "");
+      return raw == null ? fallback : raw;
+    } catch (_) {
+      return fallback;
     }
   }
 
-  // --- localStorage helpers ---
-  function saveUrlToLocalStorage(url) {
-    const trimmed = (url || "").trim();
+  function readStoredJson(key, fallback) {
     try {
-      if (trimmed) {
-        window.localStorage.setItem(LS_URL_KEY, trimmed);
-        el("urlSavedBadge").classList.remove("hidden");
-      } else {
-        window.localStorage.removeItem(LS_URL_KEY);
-        el("urlSavedBadge").classList.add("hidden");
-      }
-    } catch (_) {}
-  }
-
-  function pushRecentUrl(url) {
-    const trimmed = (url || "").trim();
-    if (!trimmed) return;
-    try {
-      const existing = JSON.parse(window.localStorage.getItem(LS_RECENT_URLS_KEY) || "[]");
-      const list = [trimmed, ...existing.filter((u) => u !== trimmed)].slice(0, 4);
-      window.localStorage.setItem(LS_RECENT_URLS_KEY, JSON.stringify(list));
-      renderRecentUrls(list);
-    } catch (_) {}
-  }
-
-  function renderRecentUrls(urls) {
-    const wrap = el("recentUrlsWrap");
-    const listEl = el("recentUrlsList");
-    if (!urls || !urls.length) {
-      wrap.classList.add("hidden");
-      return;
+      return JSON.parse(readStored(key, "null")) ?? fallback;
+    } catch (_) {
+      return fallback;
     }
-    wrap.classList.remove("hidden");
-    listEl.innerHTML = "";
+  }
+
+  function writeStored(key, value) {
+    try {
+      window.localStorage.setItem(key, typeof value === "string" ? value : JSON.stringify(value));
+    } catch (_) {}
+  }
+
+  const platformById = (id) => state.platforms.find((p) => p.id === id);
+  const nonNegative = (input) => Math.max(0, Number(input.value) || 0);
+
+  // --- Platform sections, built from the server's platform registry ---
+  function buildPlatforms(platforms) {
+    state.platforms = platforms;
+    el("platformSubtitle").textContent = platforms.map((p) => p.label).join(" · ");
+
+    const list = el("platformList");
+    list.innerHTML = "";
+    for (const platform of platforms) list.appendChild(buildPlatformSection(platform));
+
+    const pills = el("platformFilterPills");
+    pills.innerHTML = "";
+    for (const { id, label } of [{ id: "ALL", label: "All Sites" }, ...platforms]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `pill${id === state.platformFilter ? " active" : ""}`;
+      btn.dataset.platform = id;
+      btn.textContent = label;
+      pills.appendChild(btn);
+    }
+
+    const stored = readStoredJson(LS_SELECTED_KEY, null) || legacySelection();
+    for (const { id } of platforms) setSelected(id, stored.includes(id));
+  }
+
+  function legacySelection() {
+    const mode = readStored(LEGACY_MODE_KEY, "naukri");
+    return mode === "both" ? ["naukri", "wellfound"] : [mode];
+  }
+
+  function buildPlatformSection(platform) {
+    const { id } = platform;
+    const label = escapeHtml(platform.label);
+    const root = document.createElement("section");
+    root.className = "platform-panel";
+    root.style.setProperty("--accent", platform.accent);
+    root.innerHTML = `
+      <div class="platform-head">
+        <label class="platform-pick">
+          <input type="checkbox" data-ref="selected" />
+          <span class="platform-name">${label}</span>
+        </label>
+        <div class="platform-session">
+          <span class="dot" data-ref="dot"></span>
+          <span class="session-text" data-ref="sessionText">Checking…</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-ref="login">Sign in</button>
+          <button type="button" class="btn btn-accent btn-sm hidden" data-ref="save">Save Session</button>
+          <button type="button" class="btn btn-ghost btn-sm hidden" data-ref="cancel">Cancel</button>
+        </div>
+      </div>
+      <div class="platform-body hidden" data-ref="body">
+        ${
+          platform.needs_search_url
+            ? `<input type="text" inputmode="url" data-ref="url" aria-label="${label} job search URL"
+                placeholder="${escapeHtml(platform.url_placeholder || `Paste your ${platform.label} search link`)}" />
+               <div class="recent-urls hidden" data-ref="recentWrap">
+                 <span class="muted">Recent:</span>
+                 <div class="recent-chips" data-ref="recentList"></div>
+               </div>`
+            : ""
+        }
+        ${platform.note ? `<p class="safety-note">${escapeHtml(platform.note)}</p>` : ""}
+        <div class="pacing-bar">
+          <div class="pacing-group">
+            <span class="label-sm">Pacing</span>
+            <div class="seg-group" data-ref="presets" role="group" aria-label="${label} pacing">
+              ${Object.entries(PRESETS)
+                .map(([key, p]) => `<button type="button" class="seg-btn" data-preset="${key}">${p.label}</button>`)
+                .join("")}
+            </div>
+          </div>
+          <div class="custom-delays hidden" data-ref="customDelays">
+            <label class="mini-field"><span>Min (s)</span>
+              <input type="number" min="0" step="1" value="0" data-ref="min" /></label>
+            <label class="mini-field"><span>Max (s)</span>
+              <input type="number" min="0" step="1" value="0" data-ref="max" /></label>
+          </div>
+          <label class="mini-field" title="Maximum ${label} applications in 24h (0 = unlimited)"><span>Daily Cap</span>
+            <input type="number" min="0" step="1" value="0" data-ref="dailyCap" /></label>
+          <label class="mini-field" title="0 = unlimited"><span>${escapeHtml(platform.pages_label)}</span>
+            <input type="number" min="0" step="1" value="0" data-ref="maxPages" /></label>
+          <label class="toggle-field" title="Hidden browsers are blocked more often. Keep this on Visible if you can.">
+            <span class="label-sm">Browser</span>
+            <span class="toggle-control">
+              <input type="checkbox" data-ref="headless" aria-label="Run ${label} browser hidden" />
+              <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+              <span class="toggle-text" data-ref="headlessText">Visible</span>
+            </span>
+          </label>
+        </div>
+        <p class="safety-note" data-ref="pacingText"></p>
+      </div>`;
+
+    const view = {};
+    root.querySelectorAll("[data-ref]").forEach((node) => (view[node.dataset.ref] = node));
+    state.views[id] = view;
+
+    if (view.url) {
+      view.url.value = readStored(platformKey(id, "url"), "");
+      view.url.addEventListener("input", () => writeStored(platformKey(id, "url"), view.url.value.trim()));
+      renderRecentUrls(id);
+    }
+    loadPacing(id);
+    bindPlatformSection(id);
+    return root;
+  }
+
+  function setSelected(id, selected) {
+    const view = state.views[id];
+    view.selected.checked = selected;
+    view.body.classList.toggle("hidden", !selected);
+  }
+
+  const selectedIds = () => state.platforms.map((p) => p.id).filter((id) => state.views[id].selected.checked);
+
+  function pushRecentUrl(id, url) {
+    const key = platformKey(id, "recent");
+    const list = [url, ...readStoredJson(key, []).filter((u) => u !== url)].slice(0, 4);
+    writeStored(key, list);
+    renderRecentUrls(id);
+  }
+
+  function renderRecentUrls(id) {
+    const view = state.views[id];
+    const urls = readStoredJson(platformKey(id, "recent"), []);
+    view.recentWrap.classList.toggle("hidden", !urls.length);
+    view.recentList.innerHTML = "";
     for (const url of urls) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "recent-chip";
       btn.title = url;
-      btn.textContent = url.replace(/^https?:\/\/(www\.)?naukri\.com\//, "");
+      btn.textContent = url.replace(/^https?:\/\/[^/]+\//, "");
       btn.addEventListener("click", () => {
-        el("inputNaukriUrl").value = url;
-        saveUrlToLocalStorage(url);
+        view.url.value = url;
+        writeStored(platformKey(id, "url"), url);
       });
-      listEl.appendChild(btn);
+      view.recentList.appendChild(btn);
     }
   }
 
-  function savePacingToLocalStorage(platform) {
-    const cfg = PLATFORM_CONFIG[platform];
-    try {
-      window.localStorage.setItem(
-        cfg.lsKey,
-        JSON.stringify({
-          preset: state.presets[platform],
-          min: Math.max(0, Number(el(cfg.minId).value) || 0),
-          max: Math.max(0, Number(el(cfg.maxId).value) || 0),
-          dailyCap: Math.max(0, Number(el(cfg.dailyCapId).value) || 0),
-          maxPages: Math.max(0, Number(el(cfg.maxPagesId).value) || 0),
-        })
-      );
-    } catch (_) {}
-  }
-
-  function updatePacingDescription(platform) {
-    const cfg = PLATFORM_CONFIG[platform];
-    const desc = el(cfg.descId);
-    if (!desc) return;
-    const preset = state.presets[platform];
-    if (preset === "instant") {
-      desc.textContent = cfg.instantDesc;
-    } else if (preset === "fast") {
-      desc.textContent = `Fast (2–5s): waits 2–5s randomly between ${cfg.label} jobs.`;
-    } else if (preset === "safe") {
-      desc.textContent = `Safe (4–8s): waits 4–8s randomly between ${cfg.label} jobs.`;
-    } else {
-      const minD = Math.max(0, Number(el(cfg.minId).value) || 0);
-      const maxD = Math.max(minD, Number(el(cfg.maxId).value) || 0);
-      desc.textContent = `Custom (${minD}–${maxD}s): waits ${minD}–${maxD}s randomly between ${cfg.label} jobs.`;
+  // --- Pacing ---
+  function applyPreset(id, preset) {
+    const view = state.views[id];
+    const values = PRESETS[preset] || PRESETS.instant;
+    state.presets[id] = preset;
+    view.presets.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.preset === preset);
+    });
+    view.customDelays.classList.toggle("hidden", preset !== "custom");
+    if (values.max != null) {
+      view.min.value = values.min;
+      view.max.value = values.max;
     }
+    renderPacingText(id);
   }
 
-  function applyPreset(platform, preset, persist = true) {
-    const cfg = PLATFORM_CONFIG[platform];
-    state.presets[platform] = preset;
-    el(cfg.groupId)
-      .querySelectorAll(".seg-btn")
-      .forEach((b) => {
-        b.classList.toggle("active", b.dataset.preset === preset);
-      });
+  function renderPacingText(id) {
+    const view = state.views[id];
+    const min = nonNegative(view.min);
+    const max = Math.max(min, nonNegative(view.max));
+    view.pacingText.textContent =
+      max > 0
+        ? `Waits ${min}–${max}s between jobs, after each page has fully loaded.`
+        : "No extra wait between jobs. Each page, button and form still loads fully first.";
+  }
 
-    if (preset === "instant") {
-      el(cfg.minId).value = 0;
-      el(cfg.maxId).value = 0;
-      el(cfg.customWrapId).classList.add("hidden");
-    } else if (preset === "fast") {
-      el(cfg.minId).value = 2;
-      el(cfg.maxId).value = 5;
-      el(cfg.customWrapId).classList.add("hidden");
-    } else if (preset === "safe") {
-      el(cfg.minId).value = 4;
-      el(cfg.maxId).value = 8;
-      el(cfg.customWrapId).classList.add("hidden");
-    } else {
-      el(cfg.customWrapId).classList.remove("hidden");
+  function savePacing(id) {
+    const view = state.views[id];
+    writeStored(platformKey(id, "pacing"), {
+      preset: state.presets[id],
+      min: nonNegative(view.min),
+      max: nonNegative(view.max),
+      dailyCap: nonNegative(view.dailyCap),
+      maxPages: nonNegative(view.maxPages),
+    });
+  }
+
+  function loadPacing(id) {
+    const view = state.views[id];
+    const saved = readStoredJson(platformKey(id, "pacing"), {});
+    const preset = PRESETS[saved.preset] ? saved.preset : "instant";
+    if (preset === "custom") {
+      view.min.value = saved.min ?? 0;
+      view.max.value = saved.max ?? 0;
     }
-    updatePacingDescription(platform);
-    if (persist) savePacingToLocalStorage(platform);
+    applyPreset(id, preset);
+    view.dailyCap.value = saved.dailyCap ?? 0;
+    view.maxPages.value = saved.maxPages ?? 0;
   }
 
-  function loadPlatformPacing(platform) {
-    const cfg = PLATFORM_CONFIG[platform];
-    try {
-      const pacing = JSON.parse(window.localStorage.getItem(cfg.lsKey) || "null");
-      if (!pacing) return;
-      const preset = pacing.preset || "instant";
-      applyPreset(platform, preset, false);
-      if (preset === "custom") {
-        if (pacing.min != null) el(cfg.minId).value = Math.max(0, Number(pacing.min) || 0);
-        if (pacing.max != null) el(cfg.maxId).value = Math.max(0, Number(pacing.max) || 0);
-        updatePacingDescription(platform);
-      }
-      if (pacing.dailyCap != null) el(cfg.dailyCapId).value = Math.max(0, Number(pacing.dailyCap) || 0);
-      if (pacing.maxPages != null) el(cfg.maxPagesId).value = Math.max(0, Number(pacing.maxPages) || 0);
-    } catch (_) {}
-  }
-
-  function loadLocalPreferences() {
-    try {
-      const savedMode = window.localStorage.getItem(LS_MODE_KEY) || "naukri";
-      applyMode(savedMode, false);
-
-      const savedUrl = window.localStorage.getItem(LS_URL_KEY) || "";
-      if (savedUrl) {
-        el("inputNaukriUrl").value = savedUrl;
-        el("urlSavedBadge").classList.remove("hidden");
-      }
-      const recent = JSON.parse(window.localStorage.getItem(LS_RECENT_URLS_KEY) || "[]");
-      renderRecentUrls(recent);
-
-      loadPlatformPacing("naukri");
-      loadPlatformPacing("wellfound");
-
-      const savedResume = JSON.parse(window.localStorage.getItem(LS_RESUME_KEY) || "null");
-      if (savedResume && savedResume.parsed) {
-        state.resume = savedResume;
-        renderResume(savedResume);
-      }
-    } catch (_) {}
-  }
-
-  function buildPlatformPayload(platform) {
-    const cfg = PLATFORM_CONFIG[platform];
-    const minDelay = Math.max(0, Number(el(cfg.minId).value) || 0);
-    const maxDelay = Math.max(minDelay, Number(el(cfg.maxId).value) || 0);
-    el(cfg.minId).value = minDelay;
-    el(cfg.maxId).value = maxDelay;
+  function buildPlatformConfig(id) {
+    const view = state.views[id];
+    const min = nonNegative(view.min);
     return {
-      min_delay_seconds: minDelay,
-      max_delay_seconds: maxDelay,
-      max_applications_per_day: Math.max(0, Number(el(cfg.dailyCapId).value) || 0),
-      max_pages: Math.max(0, Number(el(cfg.maxPagesId).value) || 0),
-      headless: Boolean(el(cfg.toggleId).checked),
+      search_url: view.url ? view.url.value.trim() : "",
+      min_delay_seconds: min,
+      max_delay_seconds: Math.max(min, nonNegative(view.max)),
+      max_applications_per_day: nonNegative(view.dailyCap),
+      max_pages: nonNegative(view.maxPages),
+      headless: view.headless.checked,
     };
   }
 
-  // --- Pending auto-start UX ---
+  // --- Sign-in before start ---
   function renderPendingBanner() {
-    const banner = el("pendingLoginBanner");
-    const txt = el("pendingLoginText");
-    if (!state.pendingStart || !state.pendingStart.queue.length) {
-      banner.classList.add("hidden");
-      return;
-    }
-    const nextPlatform = state.pendingStart.queue[0];
-    const label = PLATFORM_CONFIG[nextPlatform].label;
-    const more = state.pendingStart.queue.length > 1;
-    txt.textContent = more
-      ? `First-time login required: sign in to ${label} in the Chromium window, then click "Save Session & Next".`
-      : `First-time login required: sign in to ${label} in the Chromium window, then click "Save Session & Start".`;
-    banner.classList.remove("hidden");
+    const pending = state.pendingStart;
+    el("pendingLoginBanner").classList.toggle("hidden", !pending);
+    if (!pending) return;
+    const { label } = platformById(pending.queue[0]);
+    const button = pending.queue.length > 1 ? "Save Session & Next" : "Save Session & Start";
+    el("pendingLoginText").textContent =
+      `Sign in to ${label} in the browser window that opened, then click "${button}" above.`;
   }
 
-  async function startLoginForPlatform(platform) {
-    const res = await api(`/api/${platform}/login/start`, { method: "POST", body: "{}" });
+  async function startLoginForPlatform(id) {
+    const res = await api(`/api/${id}/login/start`, { method: "POST", body: "{}" });
     showToast(res.message, "info");
     await refreshState();
   }
 
-  async function executeStartPayload(payload) {
-    const res = await api("/api/run/start", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+  function clearPendingStart() {
     state.pendingStart = null;
     renderPendingBanner();
-    showToast(res.message, "success");
-    await refreshState();
+  }
+
+  async function beginPendingLogin() {
+    renderPendingBanner();
+    try {
+      await startLoginForPlatform(state.pendingStart.queue[0]);
+    } catch (err) {
+      clearPendingStart();
+      showToast(err.message, "error");
+    }
+  }
+
+  async function startRun(payload) {
+    try {
+      const res = await api("/api/run/start", { method: "POST", body: JSON.stringify(payload) });
+      clearPendingStart();
+      showToast(res.message, "success");
+      await refreshState();
+    } catch (err) {
+      const missing = (err.data && err.data.missing_platforms) || [];
+      if (!missing.length) {
+        clearPendingStart();
+        showToast(err.message, "error");
+        return;
+      }
+      state.pendingStart = { payload, queue: missing.slice() };
+      await beginPendingLogin();
+    }
+  }
+
+  function bindPlatformSection(id) {
+    const view = state.views[id];
+    const run = (fn) => async () => {
+      try {
+        await fn();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+    const isPending = () => state.pendingStart && state.pendingStart.queue[0] === id;
+
+    view.selected.addEventListener("change", () => {
+      setSelected(id, view.selected.checked);
+      writeStored(LS_SELECTED_KEY, selectedIds());
+    });
+    view.presets.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      applyPreset(id, btn.dataset.preset);
+      savePacing(id);
+    });
+    for (const input of [view.min, view.max, view.dailyCap, view.maxPages]) {
+      input.addEventListener("change", () => {
+        renderPacingText(id);
+        savePacing(id);
+      });
+    }
+    view.headless.addEventListener("change", () => persistHeadless(id, view.headless.checked));
+    view.login.addEventListener("click", run(() => startLoginForPlatform(id)));
+    view.save.addEventListener(
+      "click",
+      run(async () => {
+        const res = await api(`/api/${id}/login/save`, { method: "POST", body: "{}" });
+        showToast(res.message, "success");
+        if (!isPending()) return refreshState();
+        state.pendingStart.queue.shift();
+        if (state.pendingStart.queue.length) return beginPendingLogin();
+        return startRun(state.pendingStart.payload);
+      })
+    );
+    view.cancel.addEventListener(
+      "click",
+      run(async () => {
+        const res = await api(`/api/${id}/login/cancel`, { method: "POST", body: "{}" });
+        if (isPending()) clearPendingStart();
+        showToast(res.message, "info");
+        await refreshState();
+      })
+    );
   }
 
   // --- Rendering ---
+  function renderPlatform(platform) {
+    const view = state.views[platform.id];
+    const { session } = platform;
+    const signingIn = ["launching", "awaiting_login", "saving"].includes(session.login_status);
+    view.login.classList.toggle("hidden", signingIn);
+    view.save.classList.toggle("hidden", !signingIn);
+    view.cancel.classList.toggle("hidden", !signingIn);
+
+    if (signingIn) {
+      const pending = state.pendingStart;
+      view.dot.className = "dot amber";
+      view.sessionText.textContent = "Waiting for sign-in";
+      view.sessionText.title = session.login_message || "";
+      view.save.textContent =
+        pending && pending.queue[0] === platform.id
+          ? pending.queue.length > 1
+            ? "Save Session & Next"
+            : "Save Session & Start"
+          : "Save Session";
+    } else {
+      view.dot.className = session.auth_exists ? "dot green" : "dot red";
+      view.sessionText.textContent = session.auth_exists ? "Session saved" : "Signed out";
+      view.sessionText.title = session.updated_at ? `Saved ${session.updated_at}` : "";
+      view.login.textContent = session.auth_exists ? "Sign in again" : "Sign in";
+    }
+    if (!state.savingHeadless) renderHeadless(platform.id, platform.headless);
+  }
+
+  function renderHeadless(id, enabled) {
+    const view = state.views[id];
+    view.headless.checked = enabled;
+    view.headlessText.textContent = enabled ? "Hidden" : "Visible";
+  }
+
+  async function persistHeadless(id, enabled) {
+    state.savingHeadless = true;
+    renderHeadless(id, enabled);
+    try {
+      await api("/api/settings", { method: "PUT", body: JSON.stringify({ headless: { [id]: enabled } }) });
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      state.savingHeadless = false;
+    }
+  }
+
+  function platformBadge(id) {
+    const platform = platformById(id);
+    const accent = platform ? platform.accent : "#a1a1aa";
+    return `<span class="badge badge-platform" style="--accent: ${escapeHtml(accent)}">${escapeHtml(
+      platform ? platform.label : id
+    )}</span>`;
+  }
+
+  const OUTCOME_BADGES = {
+    completed: ["badge-green", "Finished"],
+    session_expired: ["badge-amber", "Session expired, skipped"],
+    blocked: ["badge-red", "Blocked, skipped"],
+    error: ["badge-red", "Error"],
+    stopped: ["badge-muted", "Stopped"],
+    not_run: ["badge-muted", "Not run"],
+  };
+
+  function renderRunResults(results) {
+    const listEl = el("runResults");
+    listEl.classList.toggle("hidden", !results.length);
+    listEl.innerHTML = results
+      .map((r) => {
+        const [cls, text] = OUTCOME_BADGES[r.outcome] || ["badge-muted", r.outcome];
+        return `<li>${platformBadge(r.platform)}<span class="badge ${cls}">${escapeHtml(text)}</span>
+          <strong>${Number(r.stats.applied) || 0} applied</strong>
+          <span class="muted">${escapeHtml(r.reason)}</span></li>`;
+      })
+      .join("");
+  }
+
+  // --- Saved answers ---
+  function addAnswerRow(question = "", answer = "") {
+    const row = document.createElement("div");
+    row.className = "answer-row";
+    row.innerHTML = `
+      <input type="text" class="answer-q" placeholder="Question or topic" aria-label="Question" />
+      <input type="text" class="answer-a" placeholder="Your answer" aria-label="Answer" />
+      <button type="button" class="btn btn-ghost btn-sm" aria-label="Remove question">Remove</button>`;
+    row.querySelector(".answer-q").value = question;
+    row.querySelector(".answer-a").value = answer;
+    row.querySelector("button").addEventListener("click", () => row.remove());
+    el("answersList").appendChild(row);
+    return row;
+  }
+
+  function renderSavedAnswers(saved) {
+    el("answersList").innerHTML = "";
+    const known = new Set(saved.map((item) => item.question.toLowerCase()));
+    for (const item of saved) addAnswerRow(item.question, item.answer);
+    for (const question of SUGGESTED_QUESTIONS) {
+      if (!known.has(question.toLowerCase())) addAnswerRow(question);
+    }
+  }
+
+  async function saveAnswers() {
+    const answers = Array.from(el("answersList").querySelectorAll(".answer-row")).map((row) => ({
+      question: row.querySelector(".answer-q").value,
+      answer: row.querySelector(".answer-a").value,
+    }));
+    const res = await api("/api/answers", { method: "PUT", body: JSON.stringify({ answers }) });
+    renderSavedAnswers(res.saved_answers);
+    showToast(res.message, "success");
+  }
+
+  // --- Guessed answers waiting for review ---
+  const guessRows = new Map(); // guess key -> { node, question, answer } as last sent by the server
+
+  function buildGuessRow(guess) {
+    const node = document.createElement("div");
+    node.className = "guess-row";
+    node.innerHTML = `
+      <input type="text" class="guess-q" aria-label="Question" />
+      <input type="text" class="guess-a" aria-label="Answer" />
+      <button type="button" class="btn btn-secondary btn-sm" data-action="save">Save</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="dismiss">Dismiss</button>
+      <span class="guess-meta muted"></span>`;
+    node.querySelector(".guess-q").value = guess.question;
+    node.querySelector(".guess-a").value = guess.answer;
+    node.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-action]");
+      if (btn) reviewGuess(guess.key, node, btn.dataset.action);
+    });
+    return node;
+  }
+
+  function renderGuesses(guesses) {
+    const listEl = el("guessesList");
+    el("guessesCard").classList.toggle("hidden", !guesses.length);
+    el("guessesCount").textContent = guesses.length;
+
+    const currentKeys = new Set(guesses.map((g) => g.key));
+    for (const [key, { node }] of guessRows) {
+      if (currentKeys.has(key)) continue;
+      node.remove();
+      guessRows.delete(key);
+    }
+
+    // Existing rows are never moved or overwritten while edited. Going backwards
+    // lets each new row be placed before the one that follows it.
+    let next = null;
+    for (const guess of guesses.slice().reverse()) {
+      const existing = guessRows.get(guess.key);
+      const node = existing ? existing.node : buildGuessRow(guess);
+      if (existing) {
+        for (const [cls, field] of [["guess-q", "question"], ["guess-a", "answer"]]) {
+          const input = node.querySelector(`.${cls}`);
+          if (input.value === existing[field] && input.value !== guess[field]) input.value = guess[field];
+        }
+      } else {
+        listEl.insertBefore(node, next);
+      }
+      const platform = platformById(guess.platform);
+      const times = guess.times_asked === 1 ? "Asked once" : `Asked ${guess.times_asked} times`;
+      const meta = `${times} · last on ${platform ? platform.label : guess.platform}`;
+      node.querySelector(".guess-q").title = guess.question;
+      node.querySelector(".guess-a").title = guess.answer;
+      const metaEl = node.querySelector(".guess-meta");
+      if (metaEl.textContent !== meta) metaEl.textContent = meta;
+      guessRows.set(guess.key, { node, question: guess.question, answer: guess.answer });
+      next = node;
+    }
+  }
+
+  async function reviewGuess(key, node, action) {
+    const buttons = node.querySelectorAll("button");
+    buttons.forEach((btn) => (btn.disabled = true));
+    try {
+      const res = await api(`/api/guesses/${action}`, {
+        method: "POST",
+        body: JSON.stringify({
+          key,
+          question: node.querySelector(".guess-q").value,
+          answer: node.querySelector(".guess-a").value,
+        }),
+      });
+      if (res.saved) showSavedAnswer(res.saved);
+      showToast(res.message, "success");
+      await refreshState();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      buttons.forEach((btn) => (btn.disabled = false));
+    }
+  }
+
+  // Updates one row, so unsaved edits in the other rows are kept.
+  function showSavedAnswer({ question, answer }) {
+    const rows = Array.from(el("answersList").querySelectorAll(".answer-row"));
+    const match = rows.find(
+      (row) => row.querySelector(".answer-q").value.trim().toLowerCase() === question.toLowerCase()
+    );
+    if (match) match.querySelector(".answer-a").value = answer;
+    else el("answersList").prepend(addAnswerRow(question, answer));
+  }
+
   function renderResume(resumeObj) {
     const card = el("resumeSummaryCard");
     const clearBtn = el("btnClearResume");
@@ -354,91 +645,6 @@
     }
   }
 
-  function renderPlatformStatus(platform, statusObj) {
-    if (!statusObj) return;
-    const cfg = PLATFORM_CONFIG[platform];
-    const dot = el(cfg.dotId);
-    const txt = el(cfg.chipTextId);
-    const btnLogin = el(cfg.loginBtnId);
-    const btnSave = el(cfg.saveBtnId);
-    const btnCancel = el(cfg.cancelBtnId);
-
-    const activeLogin =
-      statusObj.login_status === "launching" ||
-      statusObj.login_status === "awaiting_login" ||
-      statusObj.login_status === "saving";
-
-    const isPending =
-      state.pendingStart &&
-      state.pendingStart.queue.length > 0 &&
-      state.pendingStart.queue[0] === platform;
-
-    if (activeLogin) {
-      dot.className = "dot amber";
-      txt.textContent = statusObj.login_message || `Finish ${cfg.label} sign-in…`;
-      btnLogin.classList.add("hidden");
-      btnSave.textContent = isPending
-        ? state.pendingStart.queue.length > 1
-          ? "Save Session & Next"
-          : "Save Session & Start"
-        : "Save Session";
-      btnSave.classList.remove("hidden");
-      btnCancel.classList.remove("hidden");
-    } else if (statusObj.auth_exists) {
-      dot.className = "dot green";
-      txt.textContent = `${cfg.label} Connected (${statusObj.cookie_count || 0})`;
-      btnLogin.textContent = `Re-sign in`;
-      btnLogin.classList.remove("hidden");
-      btnSave.classList.add("hidden");
-      btnCancel.classList.add("hidden");
-    } else {
-      dot.className = "dot red";
-      txt.textContent = `${cfg.label} Signed Out`;
-      btnLogin.textContent = `Sign in to ${cfg.label}`;
-      btnLogin.classList.remove("hidden");
-      btnSave.classList.add("hidden");
-      btnCancel.classList.add("hidden");
-    }
-  }
-
-  function syncHeadlessUI(platform, isHeadless) {
-    const cfg = PLATFORM_CONFIG[platform];
-    const enabled = Boolean(isHeadless);
-    const toggle = el(cfg.toggleId);
-    const settingsInput = el(cfg.settingsInputId);
-    const label = el(cfg.toggleLabelId);
-    if (toggle) toggle.checked = enabled;
-    if (settingsInput) settingsInput.checked = enabled;
-    if (label) label.textContent = enabled ? "Headless" : "Visible";
-  }
-
-  async function persistHeadlessSetting(platform, isHeadless) {
-    const cfg = PLATFORM_CONFIG[platform];
-    const enabled = Boolean(isHeadless);
-    state.savingHeadless = true;
-    syncHeadlessUI(platform, enabled);
-    const body =
-      platform === "wellfound"
-        ? { wellfound_headless: enabled }
-        : { naukri_headless: enabled, headless: enabled };
-    try {
-      await api("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify(body),
-      });
-      showToast(
-        enabled
-          ? `${cfg.label} headless mode enabled (browser runs hidden).`
-          : `${cfg.label} visible browser mode enabled (safer against blocks).`,
-        "info"
-      );
-    } catch (err) {
-      showToast(err.message, "error");
-    } finally {
-      state.savingHeadless = false;
-    }
-  }
-
   function renderEnvStatus(env) {
     el("geminiDot").className = env.gemini_configured ? "dot green" : "dot red";
     el("geminiBtnText").textContent = env.gemini_configured ? "Gemini Ready" : "Set Gemini Key";
@@ -446,17 +652,10 @@
     if (!el("inputGeminiModel").matches(":focus")) {
       el("inputGeminiModel").value = env.gemini_model || "gemini-3.5-flash-lite";
     }
-    if (!state.savingHeadless) {
-      if (!el("inputHeadless").matches(":focus") && !el("toggleHeadless").matches(":focus")) {
-        syncHeadlessUI("naukri", env.naukri_headless ?? env.headless);
-      }
-      if (!el("inputWellfoundHeadless").matches(":focus") && !el("toggleWfHeadless").matches(":focus")) {
-        syncHeadlessUI("wellfound", env.wellfound_headless ?? false);
-      }
-    }
   }
 
   function renderRunState(run) {
+    renderRunResults(run.results || []);
     const startBtn = el("btnStartRun");
     const stopBtn = el("btnStopRun");
     const strip = el("liveRunStrip");
@@ -473,11 +672,11 @@
       stopBtn.disabled = run.phase === "stopping";
       strip.classList.remove("hidden");
       spinner.classList.remove("hidden");
-      if (run.active_platform === "naukri" || run.active_platform === "wellfound") {
-        badge.textContent = run.active_platform.toUpperCase();
-        badge.className = `badge ${run.active_platform === "wellfound" ? "badge-wellfound" : "badge-naukri"}`;
-      } else {
-        badge.className = "badge hidden";
+      const active = platformById(run.active_platform);
+      badge.className = active ? "badge badge-platform" : "badge hidden";
+      if (active) {
+        badge.textContent = active.label;
+        badge.style.setProperty("--accent", active.accent);
       }
       msg.textContent = run.message || "Running…";
 
@@ -514,14 +713,6 @@
     }
   }
 
-  function platformBadge(platform) {
-    const norm = (platform || "naukri").toLowerCase();
-    if (norm === "wellfound") {
-      return '<span class="badge badge-wellfound">WELLFOUND</span>';
-    }
-    return '<span class="badge badge-naukri">NAUKRI</span>';
-  }
-
   function statusBadge(status) {
     switch (status) {
       case "APPLIED":
@@ -539,76 +730,107 @@
     }
   }
 
+  function sourceBadge(source) {
+    if (source === "saved") return '<span class="badge badge-green">Saved Answer</span>';
+    if (source === "resume") return '<span class="badge badge-green">From Resume</span>';
+    return '<span class="badge badge-amber">AI Guess</span>';
+  }
+
   function renderJobs(data) {
     const counts = data.counts || {};
-    const byPlatform = data.applied_24h_by_platform || {};
-    el("statNaukri24h").textContent = byPlatform.naukri ?? 0;
-    el("statWellfound24h").textContent = byPlatform.wellfound ?? 0;
+    el("platformStats").innerHTML =
+      `<span class="stat-label">Applied in the last 24h</span>` +
+      state.platforms.map((p) => `<span>${platformBadge(p.id)} <strong>${p.applied_24h}</strong></span>`).join("");
     el("statApplied").textContent = counts.APPLIED ?? 0;
     el("statExternal").textContent = counts.SKIPPED_EXTERNAL ?? 0;
     el("statAlready").textContent = counts.ALREADY_APPLIED ?? 0;
     el("statFailed").textContent = counts.FAILED ?? 0;
 
+    renderJobRows(data.jobs || []);
+  }
+
+  function buildJobRow(job) {
+    const metaParts = [job.company, job.location, job.salary].filter(Boolean).map(escapeHtml);
+    const qaItems = Array.isArray(job.qa) ? job.qa : [];
+    const qaHtml = qaItems.length
+      ? `<details class="qa-details">
+          <summary>Gemini answered ${qaItems.length} application question(s)</summary>
+          <div class="qa-list">
+            ${qaItems
+              .map(
+                (qa) => `
+                <div class="qa-item">
+                  <div class="qa-q">${escapeHtml(qa.question)}</div>
+                  <div class="qa-a">
+                    <span>${escapeHtml(qa.answer)}</span>
+                    ${sourceBadge(qa.source)}
+                  </div>
+                </div>`
+              )
+              .join("")}
+          </div>
+        </details>`
+      : "";
+
+    const row = document.createElement("article");
+    row.className = "job-row";
+    row.innerHTML = `
+      <div class="job-row-top">
+        <div>
+          <a class="job-title" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(job.title)}</a>
+          <div class="job-meta">${metaParts.join(" · ")}</div>
+        </div>
+        <div class="job-badges">
+          ${platformBadge(job.platform)}
+          ${statusBadge(job.status)}
+        </div>
+      </div>
+      ${job.detail ? `<div class="job-detail">${escapeHtml(job.detail)}</div>` : ""}
+      ${qaHtml}`;
+    return row;
+  }
+
+  // Rows whose job is unchanged keep their DOM node, so polling does not lose
+  // text selection, focus or expanded answers.
+  const jobRows = new Map(); // "platform:job_id" -> { node, signature }
+
+  function renderJobRows(jobs) {
     const listEl = el("jobsList");
-    const jobs = data.jobs || [];
     if (!jobs.length) {
+      jobRows.clear();
       listEl.innerHTML =
-        '<div class="empty-state">No matching jobs recorded yet. Select a platform above and click Start Applying.</div>';
+        '<div class="empty-state">No matching jobs recorded yet. Select platforms above and click Start Applying.</div>';
       return;
     }
+    listEl.querySelector(".empty-state")?.remove();
 
-    const openQaIds = new Set(
-      Array.from(listEl.querySelectorAll("details.qa-details[open]")).map(
-        (node) => node.dataset.jobKey
-      )
-    );
+    const jobKey = (job) => `${job.platform}:${job.job_id}`;
+    const currentKeys = new Set(jobs.map(jobKey));
+    for (const [key, { node }] of jobRows) {
+      if (currentKeys.has(key)) continue;
+      node.remove();
+      jobRows.delete(key);
+    }
 
-    listEl.innerHTML = jobs
-      .map((job) => {
-        const jobKey = `${job.platform || "naukri"}:${job.job_id}`;
-        const metaParts = [job.company, job.location, job.salary].filter(Boolean).map(escapeHtml);
-        const qaItems = Array.isArray(job.qa) ? job.qa : [];
-        const isOpen = openQaIds.has(jobKey);
-        const qaHtml = qaItems.length
-          ? `<details class="qa-details" data-job-key="${escapeHtml(jobKey)}"${isOpen ? " open" : ""}>
-              <summary>Gemini answered ${qaItems.length} application question(s)</summary>
-              <div class="qa-list">
-                ${qaItems
-                  .map(
-                    (qa) => `
-                    <div class="qa-item">
-                      <div class="qa-q">${escapeHtml(qa.question)}</div>
-                      <div class="qa-a">
-                        <span>${escapeHtml(qa.answer)}</span>
-                        <span class="badge ${qa.source === "resume" ? "badge-green" : "badge-amber"}">
-                          ${qa.source === "resume" ? "From Resume" : "AI Guess"}
-                        </span>
-                      </div>
-                    </div>`
-                  )
-                  .join("")}
-              </div>
-            </details>`
-          : "";
-
-        return `
-          <article class="job-row">
-            <div class="job-row-top">
-              <div>
-                <a class="job-title" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(job.title)}</a>
-                <div class="job-meta">${metaParts.join(" · ")}</div>
-              </div>
-              <div class="job-badges">
-                ${platformBadge(job.platform)}
-                ${statusBadge(job.status)}
-              </div>
-            </div>
-            ${job.detail ? `<div class="job-detail">${escapeHtml(job.detail)}</div>` : ""}
-            ${qaHtml}
-          </article>
-        `;
-      })
-      .join("");
+    let next = listEl.firstElementChild;
+    for (const job of jobs) {
+      const key = jobKey(job);
+      const signature = JSON.stringify(job);
+      const existing = jobRows.get(key);
+      let node = existing?.node;
+      if (existing?.signature !== signature) {
+        node = buildJobRow(job);
+        if (existing) {
+          const details = node.querySelector("details");
+          if (details) details.open = Boolean(existing.node.querySelector("details")?.open);
+          if (next === existing.node) next = node;
+          existing.node.replaceWith(node);
+        }
+        jobRows.set(key, { node, signature });
+      }
+      if (node === next) next = next.nextElementSibling;
+      else listEl.insertBefore(node, next);
+    }
   }
 
   async function refreshState() {
@@ -620,8 +842,14 @@
       });
       const data = await api(`/api/state?${qs.toString()}`);
       state.serverData = data;
-      renderPlatformStatus("naukri", data.naukri);
-      renderPlatformStatus("wellfound", data.wellfound);
+      if (!state.platforms.length) buildPlatforms(data.platforms);
+      state.platforms = data.platforms;
+      data.platforms.forEach(renderPlatform);
+      if (!state.answersLoaded) {
+        state.answersLoaded = true;
+        renderSavedAnswers(data.saved_answers);
+      }
+      renderGuesses(data.guesses);
       renderPendingBanner();
       renderEnvStatus(data.env);
       renderRunState(data.run);
@@ -644,7 +872,9 @@
       if (state.logsOpen) {
         el("logsOutput").textContent = (data.logs || []).join("\n") || "No logs yet.";
       }
-    } catch (_) {}
+    } catch (err) {
+      console.error("Could not refresh state", err);
+    }
   }
 
   // --- Resume Handling ---
@@ -684,8 +914,8 @@
 
   async function handleResumeFile(file) {
     if (!file) return;
-    if (file.size > 8 * 1024 * 1024) {
-      showToast("Resume file must be under 8 MB.", "error");
+    if (file.size > MAX_RESUME_BYTES) {
+      showToast("Resume file must be 10 MB or smaller.", "error");
       return;
     }
     const content_base64 = await fileToBase64(file);
@@ -697,128 +927,37 @@
   }
 
   // --- Event Wiring ---
-  function bindPlatformControls(platform) {
-    const cfg = PLATFORM_CONFIG[platform];
-
-    el(cfg.groupId)
-      .querySelectorAll(".seg-btn")
-      .forEach((btn) => {
-        btn.addEventListener("click", () => applyPreset(platform, btn.dataset.preset));
-      });
-
-    [cfg.minId, cfg.maxId, cfg.dailyCapId, cfg.maxPagesId].forEach((id) => {
-      el(id).addEventListener("change", () => {
-        updatePacingDescription(platform);
-        savePacingToLocalStorage(platform);
-      });
-    });
-
-    el(cfg.toggleId).addEventListener("change", (e) => {
-      persistHeadlessSetting(platform, e.target.checked);
-    });
-
-    el(cfg.loginBtnId).addEventListener("click", async () => {
-      try {
-        await startLoginForPlatform(platform);
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    el(cfg.saveBtnId).addEventListener("click", async () => {
-      try {
-        const res = await api(`/api/${platform}/login/save`, { method: "POST", body: "{}" });
-        showToast(res.message, "success");
-
-        if (state.pendingStart && state.pendingStart.queue[0] === platform) {
-          state.pendingStart.queue.shift();
-          renderPendingBanner();
-          if (state.pendingStart.queue.length > 0) {
-            const nextPlatform = state.pendingStart.queue[0];
-            await startLoginForPlatform(nextPlatform);
-          } else {
-            const queuedPayload = state.pendingStart.payload;
-            await executeStartPayload(queuedPayload);
-          }
-          return;
-        }
-        await refreshState();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    el(cfg.cancelBtnId).addEventListener("click", async () => {
-      try {
-        const res = await api(`/api/${platform}/login/cancel`, { method: "POST", body: "{}" });
-        if (state.pendingStart && state.pendingStart.queue[0] === platform) {
-          state.pendingStart = null;
-          renderPendingBanner();
-        }
-        showToast(res.message, "info");
-        await refreshState();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-  }
-
   function bindEvents() {
-    document.querySelectorAll("#modeSelector .mode-btn").forEach((btn) => {
-      btn.addEventListener("click", () => applyMode(btn.dataset.mode));
-    });
-
-    const urlInput = el("inputNaukriUrl");
-    urlInput.addEventListener("input", () => saveUrlToLocalStorage(urlInput.value));
-
-    bindPlatformControls("naukri");
-    bindPlatformControls("wellfound");
-
     el("launchForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const mode = state.mode;
-      const includeNaukri = mode === "naukri" || mode === "both";
-      const naukriUrl = urlInput.value.trim();
-
-      if (includeNaukri && !naukriUrl) {
-        showToast("Enter your Naukri job search URL first.", "error");
+      const platforms = selectedIds();
+      if (!platforms.length) {
+        showToast("Select at least one platform.", "error");
         return;
       }
-
-      if (includeNaukri) {
-        saveUrlToLocalStorage(naukriUrl);
-        pushRecentUrl(naukriUrl);
-      }
-      savePacingToLocalStorage("naukri");
-      savePacingToLocalStorage("wellfound");
-
-      const naukriPayload = buildPlatformPayload("naukri");
-      const wellfoundPayload = buildPlatformPayload("wellfound");
-
-      const payload = {
-        mode,
-        naukri_url: includeNaukri ? naukriUrl : "",
-        resume: state.resume ? state.resume.parsed : null,
-        naukri: naukriPayload,
-        wellfound: wellfoundPayload,
-      };
-
-      try {
-        await executeStartPayload(payload);
-      } catch (err) {
-        const missing = err.data && Array.isArray(err.data.missing_platforms) ? err.data.missing_platforms : [];
-        if (missing.length > 0) {
-          state.pendingStart = { payload, queue: missing.slice() };
-          renderPendingBanner();
-          try {
-            await startLoginForPlatform(missing[0]);
-          } catch (loginErr) {
-            state.pendingStart = null;
-            renderPendingBanner();
-            showToast(loginErr.message, "error");
-          }
+      const config = {};
+      for (const id of platforms) {
+        const view = state.views[id];
+        config[id] = buildPlatformConfig(id);
+        savePacing(id);
+        if (view.url && !config[id].search_url) {
+          showToast(`Enter your ${platformById(id).label} job search URL first.`, "error");
+          view.url.focus();
           return;
         }
+        if (view.url) pushRecentUrl(id, config[id].search_url);
+      }
+      await startRun({ platforms, config, resume: state.resume ? state.resume.parsed : null });
+    });
+
+    el("btnAddAnswer").addEventListener("click", () => {
+      addAnswerRow().querySelector(".answer-q").focus();
+    });
+    el("answersForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await saveAnswers();
+      } catch (err) {
         showToast(err.message, "error");
       }
     });
@@ -843,21 +982,15 @@
 
     el("settingsForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const nkHeadless = el("inputHeadless").checked;
-      const wfHeadless = el("inputWellfoundHeadless").checked;
       try {
         const res = await api("/api/settings", {
           method: "PUT",
           body: JSON.stringify({
             gemini_api_key: el("inputGeminiKey").value,
             gemini_model: el("inputGeminiModel").value,
-            naukri_headless: nkHeadless,
-            wellfound_headless: wfHeadless,
           }),
         });
         el("inputGeminiKey").value = "";
-        syncHeadlessUI("naukri", nkHeadless);
-        syncHeadlessUI("wellfound", wfHeadless);
         showToast(res.message, "success");
         el("settingsDrawer").classList.add("hidden");
         await refreshState();
@@ -970,7 +1103,11 @@
     });
   }
 
-  loadLocalPreferences();
+  const savedResume = readStoredJson(LS_RESUME_KEY, null);
+  if (savedResume && savedResume.parsed) {
+    state.resume = savedResume;
+    renderResume(savedResume);
+  }
   bindEvents();
   refreshState();
   window.setInterval(refreshState, 1500);

@@ -28,6 +28,9 @@ DEFAULT_USER_AGENT = (
 
 MIN_SAFE_DELAY_FLOOR = 2.0
 
+# Bot-check pages are short. Longer pages, such as job descriptions, can mention these words.
+MAX_BLOCK_PAGE_CHARS = 1_500
+
 ACCESS_BLOCK_MARKERS = (
     "access denied",
     "you don't have permission to access",
@@ -175,10 +178,13 @@ def detect_access_block(page: Page, platform_label: str = "Naukri") -> str | Non
     except Exception:  # noqa: BLE001
         body = ""
     try:
+        # Only visible ones: sites also load these invisibly on normal pages.
         has_challenge_frame = (
             page.locator(
-                "iframe[src*='captcha-delivery'], iframe[src*='datadome'], "
-                "iframe[src*='challenges.cloudflare.com'], .cf-turnstile"
+                "iframe[src*='captcha-delivery']:visible, iframe[src*='datadome']:visible, "
+                "iframe[src*='challenges.cloudflare.com']:visible, .cf-turnstile:visible, "
+                "iframe[src*='recaptcha'][title*='challenge']:visible, "
+                "iframe[src*='hcaptcha.com'][title*='challenge']:visible"
             ).count()
             > 0
         )
@@ -191,7 +197,9 @@ def detect_access_block(page: Page, platform_label: str = "Naukri") -> str | Non
             "Stopping immediately to protect your account."
         )
 
-    combined = f"{url_lower}\n{title}\n{body}"
+    combined = f"{url_lower}\n{title}"
+    if len(body) <= MAX_BLOCK_PAGE_CHARS:
+        combined = f"{combined}\n{body}"
     for marker in ACCESS_BLOCK_MARKERS:
         if marker in combined:
             return (

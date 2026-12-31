@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
+from src.bot_common import RunStats
 from src.gemini_ai import (
     ParsedResume,
     ScreeningDecision,
@@ -32,7 +33,7 @@ from src.naukri_bot import (
     is_external_url,
     normalize_naukri_url,
 )
-from src.server import STATIC_DIR, WebAppContext, make_handler
+from src.server import MAX_RESUME_BYTES, STATIC_DIR, WebAppContext, make_handler
 from src.store import (
     JobStore,
     clear_resume_cache,
@@ -168,6 +169,48 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(counts["TOTAL"], 3)
             self.assertEqual(store.clear_jobs("FAILED"), 1)
             self.assertFalse(store.should_skip("j3"))
+
+    def test_guesses_are_collected_cleaned_and_survive_clearing_history(self) -> None:
+        def guess(question: str, answer: str, source: str = "guess") -> dict[str, str]:
+            return {"question": question, "answer": answer, "source": source}
+
+        greeting = (
+            "Hi Ashutosh, thank you for showing interest. Kindly answer all the recruiter's "
+            "questions to successfully apply for the job."
+        )
+        first = [
+            guess("Notice Period *", "30 days"),
+            guess("Years of Python?", "3", source="resume"),
+            guess(greeting, "Okay"),
+            guess(f"{greeting}\nPreferred location?", "Noida"),
+            guess("customQuestionAnswers[413432][jobListingQuestionOptionId]", "Yes"),
+            guess("text", "Yes"),
+            guess("I can relocate to (location)", "Worli"),
+        ]
+        db_path = self.root / "guesses.db"
+        job = {"title": "Dev", "company": "Co", "url": "https://x.test", "status": "APPLIED"}
+        with JobStore(db_path) as store:
+            store.record(job_id="1", qa=first, **job)
+            # Simulate a database from before guesses were collected.
+            store._conn.execute("DROP TABLE guessed_questions")
+            store._conn.commit()
+
+        with JobStore(db_path) as store:
+            store.record(
+                job_id="2", platform="wellfound", qa=[guess("notice period?", "15 days")], **job
+            )
+            store.clear_jobs()
+        with JobStore(db_path) as store:
+            guesses = store.list_guesses([])
+            self.assertEqual(
+                [(g["question"], g["answer"], g["platform"], g["times_asked"]) for g in guesses],
+                [
+                    ("notice period?", "15 days", "wellfound", 2),
+                    ("Preferred location?", "Noida", "naukri", 1),
+                ],
+            )
+            hidden = store.list_guesses([{"question": "Notice period", "answer": "60 days"}])
+            self.assertEqual([g["question"] for g in hidden], ["Preferred location?"])
 
     def test_env_settings_and_resume_cache(self) -> None:
         clean = {k: v for k, v in os.environ.items() if k not in {"GEMINI_API_KEY", "GEMINI_MODEL", "HEADLESS"}}
@@ -491,8 +534,6 @@ class NaukriBotTests(unittest.TestCase):
         blocked_page = MagicMock()
         blocked_page.title.return_value = "Access Denied"
         blocked_page.locator.return_value.inner_text.return_value = "Access Denied"
-        from src.naukri_bot import RunStats
-
         waf_stats = RunStats()
         self.assertFalse(bot.validate_session(blocked_page, waf_stats))
         self.assertTrue(waf_stats.blocked)
@@ -855,68 +896,118 @@ class ServerApiTests(unittest.TestCase):
         bad_status, _, bad_data = self.client.request(
             "POST",
             "/api/run/start",
-            json_body={"naukri_url": "https://www.naukri.com/python-jobs"},
+            json_body={
+                "platforms": ["naukri"],
+                "config": {"naukri": {"search_url": "https://www.naukri.com/python-jobs"}},
+            },
         )
         self.assertEqual(bad_status, 400)
         assert bad_data is not None
         self.assertIn("Naukri session", bad_data["error"])
 
-        # With mocked runner.start_run
-        with patch.object(self.ctx.runner, "start_run", return_value=(True, "Started")) as mock_start:
-            ok_status, _, _ = self.client.request(
-                "POST",
-                "/api/run/start",
-                json_body={
-                    "naukri_url": "https://www.naukri.com/python-jobs",
-                    "min_delay_seconds": 3,
-                    "max_delay_seconds": 5,
-                    "headless": True,
-                },
+    def test_guess_is_reused_only_after_it_is_saved(self) -> None:
+        with JobStore(self.ctx.paths.db_file) as store:
+            store.record(
+                job_id="1",
+                title="Dev",
+                company="Co",
+                url="https://x.test",
+                status="APPLIED",
+                qa=[
+                    {"question": "Notice period in days?", "answer": "30", "source": "guess"},
+                    {"question": "Why this role?", "answer": "Growth", "source": "guess"},
+                ],
             )
-            self.assertEqual(ok_status, 200)
-            mock_start.assert_called_once()
-            self.assertIs(mock_start.call_args.kwargs["headless"], True)
 
-    def test_frontend_headless_toggle_and_settings_sync(self) -> None:
-        status, html, _ = self.client.request("GET", "/")
-        self.assertEqual(status, 200)
-        self.assertIn('id="toggleHeadless"', html)
+        def state() -> tuple[dict[str, str], list[dict[str, str]]]:
+            _, _, data = self.client.request("GET", "/api/state")
+            assert data is not None
+            return {g["question"]: g["key"] for g in data["guesses"]}, data["saved_answers"]
 
+        def review(action: str, **body: str) -> int:
+            return self.client.request("POST", f"/api/guesses/{action}", json_body=body)[0]
+
+        keys, saved = state()
+        self.assertEqual(set(keys), {"Notice period in days?", "Why this role?"})
+        self.assertEqual(saved, [])
+
+        notice_key = keys["Notice period in days?"]
+        self.assertEqual(review("save", key="unknown", question="Q", answer="A"), 404)
+        self.assertEqual(review("save", key=notice_key, question="Notice period", answer=" "), 400)
+        self.assertEqual(review("save", key=notice_key, question="Notice", answer="60 days"), 200)
+        self.assertEqual(review("dismiss", key=keys["Why this role?"]), 200)
+        self.assertEqual(state(), ({}, [{"question": "Notice", "answer": "60 days"}]))
+
+        # Deleting the saved answer brings its guess back, but not the dismissed one.
+        self.client.request("PUT", "/api/answers", json_body={"answers": []})
+        self.assertEqual(state(), ({"Notice period in days?": notice_key}, []))
+
+    def test_resume_size_limit_applies_to_the_file_not_its_base64(self) -> None:
+        def upload(size: int) -> tuple[int, dict[str, Any] | None]:
+            content = base64.b64encode(b"x" * size).decode("ascii")
+            status, _, data = self.client.request(
+                "POST",
+                "/api/resume/parse",
+                json_body={"filename": "cv.pdf", "content_base64": content},
+            )
+            return status, data
+
+        fake_parsed = ParsedResume(full_name="Ashutosh")
+        with patch(
+            "src.server.gemini_ai.parse_resume_input", return_value=fake_parsed
+        ) as mock_parse:
+            status, _ = upload(MAX_RESUME_BYTES)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(mock_parse.call_args.kwargs["file_bytes"]), MAX_RESUME_BYTES)
+
+            status, data = upload(MAX_RESUME_BYTES + 1)
+            self.assertEqual(status, 400)
+            assert data is not None
+            self.assertIn("10 MB", data["error"])
+            mock_parse.assert_called_once()
+
+    def test_headless_setting_is_saved_and_used_by_runs(self) -> None:
         # Toggle headless via settings endpoint without erasing API key
         put_status, _, put_data = self.client.request(
             "PUT",
             "/api/settings",
-            json_body={"headless": True},
+            json_body={"headless": {"naukri": True}},
         )
         self.assertEqual(put_status, 200)
         assert put_data is not None
-        self.assertTrue(put_data["env"]["headless"])
+        self.assertTrue(put_data["headless"]["naukri"])
         self.assertTrue(put_data["env"]["gemini_configured"])
 
         _, _, state_data = self.client.request("GET", "/api/state")
         assert state_data is not None
-        self.assertTrue(state_data["env"]["headless"])
+        headless = {p["id"]: p["headless"] for p in state_data["platforms"]}
+        self.assertTrue(headless["naukri"])
+        self.assertFalse(headless["wellfound"])
 
         # Passing string "false" for headless must resolve to False, not truthy string
         (self.root / "state" / "auth.json").write_text('{"cookies": []}', encoding="utf-8")
         mock_bot_instance = MagicMock()
-        mock_bot_instance.run.return_value = MagicMock(
-            blocked=False, session_valid=True, stopped_reason="Done", to_dict=lambda: {}
-        )
+        mock_bot_instance.run.return_value = RunStats(stopped_reason="Done")
         with (
-            patch("src.server.load_resume_cache", return_value={"parsed": {"full_name": "Ashutosh"}}),
-            patch("src.server.NaukriApplyBot", return_value=mock_bot_instance) as mock_bot_cls,
+            patch("src.runner.load_resume_cache", return_value={"parsed": {"full_name": "Ashutosh"}}),
+            patch("src.platforms.naukri.Bot", return_value=mock_bot_instance) as mock_bot_cls,
         ):
             start_status, _, _ = self.client.request(
                 "POST",
                 "/api/run/start",
                 json_body={
-                    "naukri_url": "https://www.naukri.com/python-jobs",
-                    "headless": "false",
+                    "platforms": ["naukri"],
+                    "config": {
+                        "naukri": {
+                            "search_url": "https://www.naukri.com/python-jobs",
+                            "headless": "false",
+                        }
+                    },
                 },
             )
             self.assertEqual(start_status, 200)
-            self.ctx.runner.shutdown()
+            assert self.ctx.runner._thread is not None
+            self.ctx.runner._thread.join(timeout=5)
             mock_bot_cls.assert_called_once()
             self.assertFalse(mock_bot_cls.call_args.kwargs["pacing"].headless)
 

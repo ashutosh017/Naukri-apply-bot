@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, get_args
 
 from dotenv import dotenv_values, load_dotenv, set_key
+
+from src.platforms import all_platforms, get_platform
 
 ApplyStatus = Literal[
     "APPLIED",
@@ -19,10 +22,8 @@ ApplyStatus = Literal[
     "SKIPPED_UNAVAILABLE",
     "FAILED",
 ]
-Platform = Literal["naukri", "wellfound"]
 
 VALID_STATUSES: frozenset[str] = frozenset(get_args(ApplyStatus))
-VALID_PLATFORMS: frozenset[str] = frozenset(get_args(Platform))
 SKIP_ON_RERUN_STATUSES: frozenset[str] = frozenset(
     {"APPLIED", "ALREADY_APPLIED", "SKIPPED_EXTERNAL", "SKIPPED_UNAVAILABLE"}
 )
@@ -39,9 +40,7 @@ def normalize_platform(platform: str | None, *, allow_all: bool = False) -> str 
         return None
     if allow_all and cleaned == "all":
         return "ALL"
-    if cleaned not in VALID_PLATFORMS:
-        raise ValueError(f"Invalid platform {platform!r}")
-    return cleaned
+    return get_platform(cleaned).id
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,18 +49,22 @@ class AppPaths:
 
     project_root: Path
     state_dir: Path
-    auth_file: Path
-    wellfound_auth_file: Path
     db_file: Path
     resume_file: Path
+    answers_file: Path
     log_file: Path
     env_file: Path
 
     def auth_file_for(self, platform: str) -> Path:
-        norm = normalize_platform(platform)
-        if norm == "wellfound":
-            return self.wellfound_auth_file
-        return self.auth_file
+        return self.state_dir / get_platform(platform).auth_file_name
+
+    @property
+    def auth_file(self) -> Path:
+        return self.auth_file_for("naukri")
+
+    @property
+    def wellfound_auth_file(self) -> Path:
+        return self.auth_file_for("wellfound")
 
 
 def get_project_root() -> Path:
@@ -74,10 +77,9 @@ def build_paths(project_root: Path | None = None) -> AppPaths:
     return AppPaths(
         project_root=root,
         state_dir=state_dir,
-        auth_file=state_dir / "auth.json",
-        wellfound_auth_file=state_dir / "wellfound_auth.json",
         db_file=state_dir / "app.db",
         resume_file=state_dir / "resume.json",
+        answers_file=state_dir / "saved_answers.json",
         log_file=state_dir / "app.log",
         env_file=root / ".env",
     )
@@ -109,9 +111,22 @@ def _parse_bool(raw: Any, default: bool = False) -> bool:
 class EnvSettings:
     gemini_api_key: str = ""
     gemini_model: str = ""
-    headless: bool = False
-    naukri_headless: bool = False
-    wellfound_headless: bool = False
+    headless_by_platform: dict[str, bool] = field(default_factory=dict)
+
+    def headless_for(self, platform: str) -> bool:
+        return self.headless_by_platform.get(platform, False)
+
+    @property
+    def headless(self) -> bool:
+        return self.headless_for("naukri")
+
+    @property
+    def naukri_headless(self) -> bool:
+        return self.headless_for("naukri")
+
+    @property
+    def wellfound_headless(self) -> bool:
+        return self.headless_for("wellfound")
 
 
 def read_env_settings(project_root: Path | None = None) -> EnvSettings:
@@ -128,30 +143,19 @@ def read_env_settings(project_root: Path | None = None) -> EnvSettings:
             val = os.getenv(key, "")
         return str(val).strip()
 
-    def _get_raw(key: str) -> str | None:
-        val = file_vals.get(key)
-        if val is None:
-            val = os.getenv(key)
-        return val
-
-    legacy_headless_raw = _get_raw("HEADLESS")
-    naukri_headless_raw = _get_raw("NAUKRI_HEADLESS")
-    wellfound_headless_raw = _get_raw("WELLFOUND_HEADLESS")
-
-    legacy_headless = _parse_bool(legacy_headless_raw, default=False)
-    naukri_headless = (
-        _parse_bool(naukri_headless_raw, default=legacy_headless)
-        if naukri_headless_raw is not None and str(naukri_headless_raw).strip() != ""
-        else legacy_headless
-    )
-    wellfound_headless = _parse_bool(wellfound_headless_raw, default=False)
+    headless_by_platform: dict[str, bool] = {}
+    for spec in all_platforms():
+        fallback = (
+            _parse_bool(_get(spec.headless_env_fallback), default=False)
+            if spec.headless_env_fallback
+            else False
+        )
+        headless_by_platform[spec.id] = _parse_bool(_get(spec.headless_env_key), default=fallback)
 
     return EnvSettings(
         gemini_api_key=_get("GEMINI_API_KEY"),
         gemini_model=_get("GEMINI_MODEL"),
-        headless=naukri_headless,
-        naukri_headless=naukri_headless,
-        wellfound_headless=wellfound_headless,
+        headless_by_platform=headless_by_platform,
     )
 
 
@@ -180,17 +184,12 @@ def save_env_settings(
         normalized_updates["HEADLESS"] = nk_bool
         normalized_updates["NAUKRI_HEADLESS"] = nk_bool
 
-    allowed = {
-        "GEMINI_API_KEY",
-        "GEMINI_MODEL",
-        "HEADLESS",
-        "NAUKRI_HEADLESS",
-        "WELLFOUND_HEADLESS",
-    }
+    headless_keys = {"HEADLESS", *(spec.headless_env_key for spec in all_platforms())}
+    allowed = {"GEMINI_API_KEY", "GEMINI_MODEL", *headless_keys}
     for key, raw_value in normalized_updates.items():
         if key not in allowed:
             continue
-        if key in {"HEADLESS", "NAUKRI_HEADLESS", "WELLFOUND_HEADLESS"}:
+        if key in headless_keys:
             val_str = "true" if _parse_bool(raw_value, default=False) else "false"
         else:
             val_str = str(raw_value).strip()
@@ -238,8 +237,73 @@ def clear_resume_cache(project_root: Path | None = None) -> None:
         paths.resume_file.unlink()
 
 
+def load_saved_answers(project_root: Path | None = None) -> list[dict[str, str]]:
+    """Return the user's own answers to common questions, as `{question, answer}` items."""
+    paths = build_paths(project_root)
+    try:
+        return _clean_answers(json.loads(paths.answers_file.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return []
+
+
+def save_saved_answers(
+    answers: Any, *, project_root: Path | None = None
+) -> list[dict[str, str]]:
+    cleaned = _clean_answers(answers)
+    paths = build_paths(project_root)
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = paths.answers_file.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(cleaned, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(paths.answers_file)
+    return cleaned
+
+
+def _clean_answers(raw: Any) -> list[dict[str, str]]:
+    """Drop incomplete rows, and keep the last answer when a question is repeated."""
+    if not isinstance(raw, list):
+        raise ValueError("Answers must be a list.")
+    by_question: dict[str, dict[str, str]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each answer needs a question and an answer.")
+        question = " ".join(str(item.get("question") or "").split())
+        answer = str(item.get("answer") or "").strip()
+        if question and answer:
+            by_question[question.lower()] = {"question": question, "answer": answer}
+    return list(by_question.values())
+
+
+# Naukri's chat opens with this greeting, sometimes with the first question right after it.
+_GREETING = re.compile(
+    r"^hi\b[^,]*,\s*thank you for showing interest\.\s*"
+    r"kindly answer all the recruiter.?s questions to successfully apply for the job\.?\s*",
+    re.IGNORECASE,
+)
+# Recorded when a field has no label: its form name, or only its type.
+_FIELD_NAME = re.compile(r"^(?=\S*[._\[])\S+$")
+_NOT_QUESTIONS = frozenset(
+    {
+        *("text", "number", "textarea", "select", "radio", "checkbox"),
+        # Wellfound's location step is a fixed choice, so a saved answer would not change it.
+        *("i can relocate to (location)", "update your location preferences"),
+    }
+)
+
+
+def _clean_guess_question(raw: Any) -> str:
+    """Return the readable question, or "" when there is nothing the user could review."""
+    question = _GREETING.sub("", " ".join(str(raw or "").split())).rstrip(" *")
+    if question.lower() in _NOT_QUESTIONS or _FIELD_NAME.match(question):
+        return ""
+    return question
+
+
+def _question_key(question: str) -> str:
+    return " ".join(question.lower().split()).rstrip(" *?:.")
+
+
 class JobStore:
-    """SQLite persistence for applied/skipped jobs and 24-hour safety cap tracking."""
+    """SQLite persistence for job history, 24-hour safety cap tracking, and guessed answers."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -247,6 +311,7 @@ class JobStore:
         self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._init_guesses()
 
     def _init_schema(self) -> None:
         with self._conn:
@@ -299,7 +364,7 @@ class JobStore:
             return
 
         platform_expr = (
-            "CASE WHEN platform IN ('naukri', 'wellfound') THEN platform ELSE 'naukri' END"
+            "COALESCE(NULLIF(LOWER(TRIM(platform)), ''), 'naukri')"
             if "platform" in col_names
             else "'naukri'"
         )
@@ -347,6 +412,102 @@ class JobStore:
         )
         self._conn.execute("DROP TABLE applications")
         self._conn.execute("ALTER TABLE applications_new RENAME TO applications")
+
+    def _init_guesses(self) -> None:
+        """Create the guesses table, filling it once from the job history."""
+        exists_sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'guessed_questions'"
+        if self._conn.execute(exists_sql).fetchone():
+            return
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self._conn.execute(exists_sql).fetchone():
+                return  # Another connection created it while this one waited.
+            self._conn.execute(
+                """
+                CREATE TABLE guessed_questions (
+                    question_key TEXT PRIMARY KEY,
+                    question TEXT NOT NULL,
+                    answer TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    times_asked INTEGER NOT NULL DEFAULT 1,
+                    last_seen TIMESTAMP NOT NULL,
+                    dismissed INTEGER NOT NULL DEFAULT 0,
+                    saved_as TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            rows = self._conn.execute(
+                "SELECT platform, qa_json, updated_at FROM applications ORDER BY updated_at, rowid"
+            ).fetchall()
+            for row in rows:
+                try:
+                    qa = json.loads(row["qa_json"] or "[]")
+                except json.JSONDecodeError:
+                    continue
+                self._add_guesses(str(row["platform"]), qa, seen_at=row["updated_at"])
+
+    def _add_guesses(
+        self, platform: str, qa: list[dict[str, Any]], *, seen_at: str | None = None
+    ) -> None:
+        guesses: dict[str, tuple[str, str]] = {}
+        for item in qa:
+            if item.get("source") != "guess":
+                continue
+            question = _clean_guess_question(item.get("question"))
+            answer = str(item.get("answer") or "").strip()
+            if question and answer:
+                guesses[_question_key(question)] = (question, answer)
+        self._conn.executemany(
+            """
+            INSERT INTO guessed_questions (question_key, question, answer, platform, last_seen)
+            VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+            ON CONFLICT(question_key) DO UPDATE SET
+                question = excluded.question,
+                answer = excluded.answer,
+                platform = excluded.platform,
+                last_seen = excluded.last_seen,
+                times_asked = times_asked + 1
+            """,
+            [(key, q, a, platform, seen_at) for key, (q, a) in guesses.items()],
+        )
+
+    def list_guesses(self, saved_answers: list[dict[str, str]]) -> list[dict[str, Any]]:
+        """Return guesses to review, most asked first.
+
+        A guess is hidden only while its saved answer exists, so deleting that answer brings it back.
+        """
+        saved_keys = {_question_key(item["question"]) for item in saved_answers}
+        rows = self._conn.execute(
+            """
+            SELECT question_key AS key, question, answer, platform, times_asked, last_seen, saved_as
+            FROM guessed_questions
+            WHERE dismissed = 0
+            ORDER BY times_asked DESC, last_seen DESC, question_key
+            """
+        ).fetchall()
+        guesses = [dict(row) for row in rows]
+        return [g for g in guesses if not {g["key"], g.pop("saved_as")} & saved_keys]
+
+    def has_guess(self, key: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM guessed_questions WHERE question_key = ?", (key,)
+        ).fetchone()
+        return row is not None
+
+    def mark_guess_saved(self, key: str, question: str) -> None:
+        """Link a guess to its saved answer, whose question the user may have reworded."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE guessed_questions SET saved_as = ? WHERE question_key = ?",
+                (_question_key(question), key),
+            )
+
+    def dismiss_guess(self, key: str) -> bool:
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE guessed_questions SET dismissed = 1 WHERE question_key = ?", (key,)
+            )
+            return cursor.rowcount > 0
 
     def should_skip(self, job_id: str, *, platform: str = "naukri") -> bool:
         """Return True if this job was already applied or confirmed external on this platform."""
@@ -412,6 +573,7 @@ class JobStore:
                     search_url,
                 ),
             )
+            self._add_guesses(norm_platform, qa or [])
 
     def count_applied_last_24h(self, platform: str | None = None) -> int:
         norm_platform = normalize_platform(platform, allow_all=True)

@@ -3,47 +3,43 @@
 from __future__ import annotations
 
 import logging
-import random
 import re
-import threading
-import time
-from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import urljoin, urlparse
+from typing import Any
+from urllib.parse import urljoin
 
-from playwright.sync_api import (
-    BrowserContext,
-    Locator,
-    Page,
-    TimeoutError as PlaywrightTimeoutError,
-    sync_playwright,
-)
+from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
 
-from src import gemini_ai
 from src.bot_common import (
-    DEFAULT_USER_AGENT,
-    DEFAULT_VIEWPORT,
-    MIN_SAFE_DELAY_FLOOR,
-    AnswerFn,
+    MIN_SAFE_DELAY_FLOOR,  # noqa: F401  (re-exported)
     JobCard,
-    PlatformLoginManager,
     RunStats,
-    SafetyPacing,
-    StatusCallback,
+    SafetyPacing,  # noqa: F401  (re-exported)
     detect_access_block,
     first_text as _first_text,
-    human_delay,
-    interruptible_sleep,
     is_element_actionable,
 )
-from src.gemini_ai import ParsedResume, ScreeningDecision
-from src.store import JobStore
+from src.gemini_ai import ScreeningDecision
+from src.platform_bot import ApplyKind, ApplyResult, PlatformBot
+from src.platforms.spec import PlatformSpec
 
 logger = logging.getLogger(__name__)
 
 NAUKRI_BASE_URL = "https://www.naukri.com"
 NAUKRI_HOMEPAGE_URL = "https://www.naukri.com/mnjuser/homepage"
 NAUKRI_LOGIN_URL = "https://www.naukri.com/nlogin/login"
+
+SPEC = PlatformSpec(
+    id="naukri",
+    label="Naukri",
+    hosts=("naukri.com",),
+    login_url=NAUKRI_LOGIN_URL,
+    logged_in_check=lambda url: "mnjuser" in (url or "").lower(),
+    url_placeholder="https://www.naukri.com/full-stack-developer-jobs?k=...",
+    accent="#86efac",
+    order=10,
+    auth_filename="auth.json",
+    headless_env_fallback="HEADLESS",
+)
 
 MAX_CHATBOT_TURNS = 12
 
@@ -127,25 +123,12 @@ NEXT_PAGE_SELECTORS = (
     "[class*='pagination'] a:last-child",
 )
 
-_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\((https?://[^)\s]+)\)$")
 _JOB_ID_FROM_URL_RE = re.compile(r"-(\d{6,})(?:\?|$|/)")
 
 
 def normalize_naukri_url(raw_url: str) -> str:
     """Validate and normalize a Naukri search/listing URL."""
-    cleaned = (raw_url or "").strip()
-    match = _MARKDOWN_LINK_RE.match(cleaned)
-    if match:
-        cleaned = match.group(2).strip()
-    if cleaned and not cleaned.startswith(("http://", "https://")):
-        cleaned = f"https://{cleaned}"
-    parsed = urlparse(cleaned)
-    host = parsed.netloc.lower()
-    if parsed.scheme not in {"http", "https"} or not host:
-        raise ValueError("Please enter a valid Naukri URL (e.g. https://www.naukri.com/...).")
-    if not (host == "naukri.com" or host.endswith(".naukri.com")):
-        raise ValueError("URL must be a naukri.com link.")
-    return cleaned
+    return SPEC.resolve_listing_url(raw_url)
 
 
 def extract_job_id_from_url(job_url: str) -> str:
@@ -156,15 +139,7 @@ def extract_job_id_from_url(job_url: str) -> str:
 
 
 def is_external_url(url: str) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    if parsed.scheme in {"about", "javascript", "data", ""}:
-        return False
-    if not parsed.netloc:
-        return False
-    host = parsed.netloc.lower()
-    return not (host == "naukri.com" or host.endswith(".naukri.com"))
+    return SPEC.is_external_url(url)
 
 
 def is_login_redirect(page: Page) -> bool:
@@ -182,231 +157,58 @@ def is_login_redirect(page: Page) -> bool:
     return False
 
 
-class NaukriApplyBot:
-    """Applies to all eligible internal Naukri jobs from a search URL with safe pacing."""
+class NaukriApplyBot(PlatformBot):
+    """Applies to all eligible internal Naukri jobs from a search URL."""
 
-    def __init__(
-        self,
-        *,
-        search_url: str,
-        resume: ParsedResume | dict[str, Any],
-        store: JobStore,
-        auth_file: Path,
-        api_key: str = "",
-        gemini_model: str = "",
-        pacing: SafetyPacing | None = None,
-        answer_fn: AnswerFn | None = None,
-        stop_event: threading.Event | None = None,
-        sleep_fn: Callable[[float], None] = time.sleep,
-        status_callback: StatusCallback | None = None,
-    ) -> None:
-        self.search_url = normalize_naukri_url(search_url)
-        self.resume = resume if isinstance(resume, dict) else resume.model_dump()
-        self.store = store
-        self.auth_file = Path(auth_file)
-        self.pacing = (pacing or SafetyPacing()).normalized()
-        self.stop_event = stop_event or threading.Event()
-        self.sleep_fn = sleep_fn
-        self.status_callback = status_callback
+    spec = SPEC
+    load_timeout_ms = 0  # The readiness poll is enough here; `load` waits on slow trackers.
+    post_click_wait_ms = 1_500
+    jd_selectors = JD_SNIPPET_SELECTORS
 
-        if answer_fn is not None:
-            self.answer_fn = answer_fn
-        else:
-            model_opt = gemini_model.strip() or None
-            self.answer_fn = lambda q, opts, ftype, meta, hist: gemini_ai.answer_screening_question(
-                question=q,
-                options=opts,
-                field_type=ftype,
-                platform="naukri",
-                resume=self.resume,
-                job_meta=meta,
-                qa_history=hist,
-                api_key=api_key or None,
-                model=model_opt,
-            )
+    def open_listing(self, page: Page, stats: RunStats) -> bool:
+        if not self.validate_session(page, stats):
+            return False
+        self.emit(phase="loading_search", message="Opening search URL...")
+        return self._open_search_url(page, stats)
 
-    def _emit(self, **fields: Any) -> None:
-        if self.status_callback is not None:
-            try:
-                self.status_callback(fields)
-            except Exception:  # noqa: BLE001
-                pass
+    def extract_cards(self, page: Page) -> list[JobCard]:
+        return self.extract_cards_from_current_page(page)
 
-    def _interruptible_sleep(self, seconds: float, reason: str) -> bool:
-        return interruptible_sleep(
-            seconds,
-            reason,
-            stop_event=self.stop_event,
-            sleep_fn=self.sleep_fn,
-            emit_fn=self._emit,
-        )
+    def load_more(self, page: Page, cards: list[JobCard]) -> bool:
+        before = self._listing_fingerprint(page)
+        if not self._advance_to_next_page(page):
+            return False
+        # The SPA can keep showing the old page for a while after Next is clicked.
+        for _ in range(25):
+            if self.stop_event.is_set() or self._listing_fingerprint(page) != before:
+                break
+            page.wait_for_timeout(400)
+        return True
 
-    def _human_delay(self, label: str = "Safe human pacing before next job") -> bool:
-        return human_delay(
-            self.pacing,
-            label,
-            stop_event=self.stop_event,
-            sleep_fn=self.sleep_fn,
-            emit_fn=self._emit,
-        )
+    def inspect_apply(self, page: Page) -> tuple[ApplyKind, Locator | None]:
+        return self._inspect_apply_button(page)
 
-    def run(self) -> RunStats:
-        if not self.auth_file.exists():
-            msg = "Naukri session not found. Click 'Sign in to Naukri' first."
-            logger.error(msg)
-            self._emit(phase="error", message=msg)
-            return RunStats(session_valid=False, stopped_reason=msg)
+    def complete_application(
+        self, page: Page, card: JobCard, job_meta: dict[str, Any]
+    ) -> ApplyResult:
+        return ApplyResult.from_note(*self._handle_apply_drawer(page, card, job_meta))
 
-        stats = RunStats()
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(
-                headless=self.pacing.headless,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            context_kwargs: dict[str, Any] = {
-                "storage_state": str(self.auth_file),
-                "viewport": DEFAULT_VIEWPORT,
-                "user_agent": DEFAULT_USER_AGENT,
-            }
-            context = browser.new_context(**context_kwargs)
-            context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-            )
-            try:
-                stats = self.run_with_context(context)
-            finally:
-                for closer in (context.close, browser.close):
-                    try:
-                        closer()
-                    except Exception:  # noqa: BLE001
-                        pass
-        return stats
+    def is_login_page(self, page: Page) -> bool:
+        return is_login_redirect(page)
 
-    def run_with_context(self, context: BrowserContext) -> RunStats:
-        stats = RunStats()
-        search_page = context.new_page()
+    def before_job(self, listing_page: Page, card: JobCard) -> None:
+        self._scroll_to_job_card(listing_page, card)
+
+    def _listing_fingerprint(self, page: Page) -> Any:
         try:
-            self._emit(phase="checking_session", message="Verifying Naukri login session...")
-            if not self.validate_session(search_page, stats):
-                return stats
-
-            self._emit(phase="loading_search", message=f"Opening search URL...")
-            if not self._open_search_url(search_page, stats):
-                return stats
-
-            seen_in_run: set[str] = set()
-            seen_page_signatures: set[tuple[str, ...]] = set()
-            applied_since_break = 0
-
-            page_idx = 0
-            while True:
-                if self.stop_event.is_set():
-                    stats.stopped_reason = "Stopped by user."
-                    break
-                page_idx += 1
-
-                stats.pages_visited += 1
-                cards = self.extract_cards_from_current_page(search_page)
-                if not cards:
-                    if page_idx == 1:
-                        logger.info("No job cards found on %s", self.search_url)
-                        stats.stopped_reason = "No job listings found on this Naukri URL."
-                    else:
-                        stats.stopped_reason = "Reached end of search results."
-                    break
-
-                signature = tuple(c.job_id for c in cards)
-                if signature in seen_page_signatures:
-                    stats.stopped_reason = "Reached end of search results."
-                    break
-                seen_page_signatures.add(signature)
-                stats.discovered += len(cards)
-                logger.info("Page %d: found %d job cards.", page_idx, len(cards))
-
-                applied_24h = self.store.count_applied_last_24h(platform="naukri")
-                if (
-                    self.pacing.max_applications_per_day > 0
-                    and applied_24h >= self.pacing.max_applications_per_day
-                ):
-                    stats.stopped_reason = (
-                        f"Reached daily safety cap ({applied_24h}/"
-                        f"{self.pacing.max_applications_per_day} in 24h)."
-                    )
-                    logger.info(stats.stopped_reason)
-                    return stats
-
-                for card in cards:
-                    if self.stop_event.is_set():
-                        stats.stopped_reason = "Stopped by user."
-                        break
-
-                    if card.job_id in seen_in_run or self.store.should_skip(card.job_id, platform="naukri"):
-                        stats.skipped_seen += 1
-                        continue
-                    seen_in_run.add(card.job_id)
-
-                    applied_24h = self.store.count_applied_last_24h(platform="naukri")
-                    if (
-                        self.pacing.max_applications_per_day > 0
-                        and applied_24h >= self.pacing.max_applications_per_day
-                    ):
-                        stats.stopped_reason = (
-                            f"Reached daily safety cap ({applied_24h}/"
-                            f"{self.pacing.max_applications_per_day} in 24h)."
-                        )
-                        logger.info(stats.stopped_reason)
-                        return stats
-
-                    self._scroll_to_job_card(search_page, card)
-                    if self.pacing.max_delay_seconds > 0:
-                        if not self._human_delay("Waiting safely before next job"):
-                            stats.stopped_reason = "Stopped by user."
-                            return stats
-
-                    was_applied = self._process_job_card(
-                        context,
-                        card,
-                        stats,
-                    )
-                    if stats.blocked or not stats.session_valid:
-                        return stats
-
-                    if was_applied and self.pacing.batch_pause_max_seconds > 0:
-                        applied_since_break += 1
-                        if applied_since_break >= self.pacing.batch_pause_every:
-                            applied_since_break = 0
-                            breather = random.uniform(
-                                self.pacing.batch_pause_min_seconds,
-                                self.pacing.batch_pause_max_seconds,
-                            )
-                            if not self._interruptible_sleep(
-                                breather,
-                                "Taking a natural breather to prevent Naukri rate-limiting",
-                            ):
-                                stats.stopped_reason = "Stopped by user."
-                                return stats
-
-                if self.stop_event.is_set():
-                    stats.stopped_reason = "Stopped by user."
-                    break
-
-                if self.pacing.max_pages > 0 and page_idx >= self.pacing.max_pages:
-                    stats.stopped_reason = f"Completed {self.pacing.max_pages} search pages."
-                    break
-
-                self._emit(phase="paginating", message=f"Checking for page {page_idx + 1}...")
-                if not self._advance_to_next_page(search_page):
-                    stats.stopped_reason = "Finished all available pages on this link."
-                    break
-        finally:
-            try:
-                search_page.close()
-            except Exception:  # noqa: BLE001
-                pass
-
-        if not stats.stopped_reason:
-            stats.stopped_reason = "Finished applying to all eligible jobs."
-        return stats
+            return page.evaluate(
+                """(selector) => Array.from(document.querySelectorAll(selector))
+                    .map((el) => el.getAttribute('data-job-id') || el.querySelector('a')?.href || '')
+                    .join('|')""",
+                CARD_CONTAINER_SELECTOR,
+            )
+        except Exception:  # noqa: BLE001
+            return None
 
     def _scroll_to_job_card(self, search_page: Page, card: JobCard) -> None:
         """Scroll the search results page to bring the active job card into view."""
@@ -578,452 +380,6 @@ class NaukriApplyBot:
             except Exception:  # noqa: BLE001
                 continue
         return False
-
-    def _precheck_page_cards(
-        self,
-        context: BrowserContext,
-        search_page: Page,
-        cards: list[JobCard],
-        seen_in_run: set[str],
-        stats: RunStats,
-    ) -> list[tuple[JobCard, Page, tuple[str, Locator | None]]]:
-        """Open unseen jobs on the page 1s apart, close external/already-applied tabs, and return remaining tabs."""
-        opened: list[tuple[JobCard, Page]] = []
-        for card in cards:
-            if self.stop_event.is_set():
-                stats.stopped_reason = "Stopped by user."
-                break
-            if card.job_id in seen_in_run or self.store.should_skip(card.job_id):
-                stats.skipped_seen += 1
-                continue
-            seen_in_run.add(card.job_id)
-
-            if is_external_url(card.job_url):
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail="Job link points outside naukri.com.",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                continue
-
-            self._scroll_to_job_card(search_page, card)
-            job_page = context.new_page()
-            try:
-                job_page.goto(card.job_url, wait_until="domcontentloaded", timeout=35_000)
-                opened.append((card, job_page))
-            except Exception as exc:  # noqa: BLE001
-                detail = f"Failed to load job page: {exc}"
-                logger.warning("Job %s load error: %s", card.job_id, exc)
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="FAILED",
-                    detail=detail,
-                    search_url=self.search_url,
-                )
-                stats.failed += 1
-                try:
-                    job_page.close()
-                except Exception:  # noqa: BLE001
-                    pass
-
-            if self.stop_event.is_set():
-                stats.stopped_reason = "Stopped by user."
-                break
-            self.sleep_fn(1.0)
-
-        remaining: list[tuple[JobCard, Page]] = []
-        for idx, (card, job_page) in enumerate(opened):
-            if self.stop_event.is_set() or stats.blocked or not stats.session_valid:
-                for _, leftover in opened[idx:]:
-                    try:
-                        if not leftover.is_closed():
-                            leftover.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                break
-
-            if is_login_redirect(job_page):
-                stats.session_valid = False
-                stats.stopped_reason = "Naukri session expired mid-run. Please sign in again."
-                for _, leftover in opened[idx:]:
-                    try:
-                        if not leftover.is_closed():
-                            leftover.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                break
-
-            block = detect_access_block(job_page)
-            if block:
-                stats.blocked = True
-                stats.stopped_reason = block
-                for _, leftover in opened[idx:]:
-                    try:
-                        if not leftover.is_closed():
-                            leftover.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                break
-
-            if is_external_url(job_page.url):
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail=f"Redirected to external website ({job_page.url}).",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                try:
-                    job_page.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
-
-            button_kind, apply_btn = self._inspect_apply_button(job_page)
-            if button_kind == "EXTERNAL":
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail="Requires applying on an external company website.",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                logger.info("Skipped external job: %s @ %s", card.title, card.company)
-                try:
-                    job_page.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
-
-            if button_kind == "ALREADY_APPLIED":
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="ALREADY_APPLIED",
-                    detail="Already applied on Naukri.",
-                    search_url=self.search_url,
-                )
-                stats.already_applied += 1
-                try:
-                    job_page.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
-
-            remaining.append((card, job_page, (button_kind, apply_btn)))
-
-        return remaining
-
-    def _process_job_card(
-        self,
-        context: BrowserContext,
-        card: JobCard,
-        stats: RunStats,
-        *,
-        preopened_page: Page | None = None,
-        prechecked_button: tuple[str, Locator | None] | None = None,
-    ) -> bool:
-        """Open a single job listing and apply if internal. Returns True if applied."""
-        self._emit(
-            phase="applying",
-            current_job={"job_id": card.job_id, "title": card.title, "company": card.company, "url": card.job_url},
-            message=f"Opening {card.title} @ {card.company}...",
-        )
-
-        if is_external_url(card.job_url):
-            self.store.record(
-                job_id=card.job_id,
-                title=card.title,
-                company=card.company,
-                url=card.job_url,
-                location=card.location,
-                salary=card.salary,
-                status="SKIPPED_EXTERNAL",
-                detail="Job link points outside naukri.com.",
-                search_url=self.search_url,
-            )
-            stats.skipped_external += 1
-            return False
-
-        job_page = preopened_page if preopened_page is not None else context.new_page()
-        try:
-            if preopened_page is None:
-                try:
-                    job_page.goto(card.job_url, wait_until="domcontentloaded", timeout=35_000)
-                except Exception as exc:  # noqa: BLE001
-                    detail = f"Failed to load job page: {exc}"
-                    logger.warning("Job %s load error: %s", card.job_id, exc)
-                    self.store.record(
-                        job_id=card.job_id,
-                        title=card.title,
-                        company=card.company,
-                        url=card.job_url,
-                        location=card.location,
-                        salary=card.salary,
-                        status="FAILED",
-                        detail=detail,
-                        search_url=self.search_url,
-                    )
-                    stats.failed += 1
-                    return False
-
-            if is_login_redirect(job_page):
-                stats.session_valid = False
-                stats.stopped_reason = "Naukri session expired mid-run. Please sign in again."
-                return False
-
-            block = detect_access_block(job_page)
-            if block:
-                stats.blocked = True
-                stats.stopped_reason = block
-                return False
-
-            if is_external_url(job_page.url):
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail=f"Redirected to external website ({job_page.url}).",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                return False
-
-            self._wait_for_apply_state(job_page)
-            try:
-                job_page.evaluate("window.scrollBy(0, 260)")
-            except Exception:  # noqa: BLE001
-                pass
-
-            button_kind, apply_btn = (
-                prechecked_button
-                if prechecked_button is not None
-                else self._inspect_apply_button(job_page)
-            )
-
-            if button_kind == "ALREADY_APPLIED":
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="ALREADY_APPLIED",
-                    detail="Already applied on Naukri.",
-                    search_url=self.search_url,
-                )
-                stats.already_applied += 1
-                return False
-
-            if button_kind == "EXTERNAL":
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail="Applies on external company website.",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                logger.info("Skipped external job: %s @ %s", card.title, card.company)
-                return False
-
-            if button_kind == "MISSING" or apply_btn is None:
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_UNAVAILABLE",
-                    detail="Apply button not available (job may be closed).",
-                    search_url=self.search_url,
-                )
-                stats.skipped_unavailable += 1
-                return False
-
-            jd_snippet = _first_text(job_page, JD_SNIPPET_SELECTORS, default="")[:2000]
-            job_meta = {
-                "job_id": card.job_id,
-                "title": card.title,
-                "company": card.company,
-                "experience": card.experience,
-                "salary": card.salary,
-                "location": card.location,
-                "jd_excerpt": jd_snippet,
-            }
-
-            # Click Apply and watch for external popup tabs or redirects
-            pages_before = set(context.pages)
-            try:
-                apply_btn.click(timeout=10_000)
-            except Exception as exc:  # noqa: BLE001
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="FAILED",
-                    detail=f"Could not click Apply button: {exc}",
-                    search_url=self.search_url,
-                )
-                stats.failed += 1
-                return False
-
-            job_page.wait_for_timeout(1_500)
-
-            new_pages = [p for p in context.pages if p not in pages_before]
-            if new_pages:
-                opened_external = False
-                external_dest = ""
-                for new_p in new_pages:
-                    try:
-                        new_p.wait_for_load_state("domcontentloaded", timeout=5_000)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    if is_external_url(new_p.url):
-                        opened_external = True
-                        external_dest = new_p.url
-                    try:
-                        new_p.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                if opened_external:
-                    self.store.record(
-                        job_id=card.job_id,
-                        title=card.title,
-                        company=card.company,
-                        url=card.job_url,
-                        location=card.location,
-                        salary=card.salary,
-                        status="SKIPPED_EXTERNAL",
-                        detail=f"Apply opened external website ({external_dest}).",
-                        search_url=self.search_url,
-                    )
-                    stats.skipped_external += 1
-                    logger.info("Skipped external popup: %s @ %s", card.title, card.company)
-                    return False
-
-            if is_external_url(job_page.url):
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail=f"Apply redirected to external site ({job_page.url}).",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                return False
-
-            applied_ok, qa_log, note = self._handle_apply_drawer(job_page, card, job_meta)
-            if note == "EXTERNAL_REDIRECT":
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail="Redirected to external website during apply flow.",
-                    qa=qa_log,
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                return False
-
-            if applied_ok:
-                detail = (
-                    f"Applied ({len(qa_log)} sidepanel question(s) answered)"
-                    if qa_log
-                    else "Applied directly (1-click)"
-                )
-                self.store.record(
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="APPLIED",
-                    detail=detail,
-                    qa=qa_log,
-                    search_url=self.search_url,
-                )
-                stats.applied += 1
-                logger.info("Applied: %s @ %s (%d Q&As)", card.title, card.company, len(qa_log))
-                return True
-
-            self.store.record(
-                job_id=card.job_id,
-                title=card.title,
-                company=card.company,
-                url=card.job_url,
-                location=card.location,
-                salary=card.salary,
-                status="FAILED",
-                detail=note or "Application confirmation not detected.",
-                qa=qa_log,
-                search_url=self.search_url,
-            )
-            stats.failed += 1
-            logger.warning("Failed: %s @ %s -> %s", card.title, card.company, note)
-            return False
-        finally:
-            try:
-                job_page.close()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _wait_for_apply_state(self, job_page: Page, timeout_ms: int = 8_000) -> None:
-        """Wait for the SPA job page to render either an Apply button or Already Applied state."""
-        combined = ", ".join((*ALREADY_APPLIED_SELECTORS, *APPLY_BUTTON_SELECTORS))
-        try:
-            job_page.wait_for_selector(combined, state="visible", timeout=timeout_ms)
-        except Exception:  # noqa: BLE001
-            # Let _inspect_apply_button decide (e.g. closed/unavailable job).
-            pass
 
     def _inspect_apply_button(self, job_page: Page) -> tuple[str, Locator | None]:
         for selector in ALREADY_APPLIED_SELECTORS:
@@ -1603,6 +959,8 @@ class NaukriApplyBot:
                 if confirmed:
                     return True, qa_log, None
                 if drawer is None:
+                    if turn == 0:
+                        return False, qa_log, "NOT_OPENED:Apply was clicked but nothing opened."
                     return False, qa_log, "Sidepanel closed without application confirmation."
 
             question = self._read_latest_bot_prompt(drawer)
@@ -1666,7 +1024,7 @@ class NaukriApplyBot:
             previous_state = current_state
             previous_question = normalized_q
 
-            self._emit(
+            self.emit(
                 phase="answering",
                 current_job={"job_id": card.job_id, "title": card.title, "company": card.company, "url": card.job_url},
                 message=f"Answering question {turn + 1} for {card.title}...",
@@ -1717,17 +1075,4 @@ class NaukriApplyBot:
             False,
             qa_log,
             f"Sidepanel did not confirm within {MAX_CHATBOT_TURNS} questions.",
-        )
-
-
-class NaukriLoginManager(PlatformLoginManager):
-    """Manages an interactive headed Chromium window for signing into Naukri.com."""
-
-    def __init__(self, auth_path: Path) -> None:
-        super().__init__(
-            platform="naukri",
-            platform_label="Naukri",
-            login_url=NAUKRI_LOGIN_URL,
-            auth_path=auth_path,
-            logged_in_check=lambda url: "mnjuser" in (url or "").lower(),
         )

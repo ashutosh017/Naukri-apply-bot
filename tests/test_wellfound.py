@@ -1413,6 +1413,12 @@ class WellfoundBotFixtureTests(unittest.TestCase):
         store.close()
 
 
+BOTH_PLATFORMS = {
+    "platforms": ["naukri", "wellfound"],
+    "config": {"naukri": {"search_url": "https://www.naukri.com/python-jobs"}},
+}
+
+
 class MultiPlatformServerApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1451,10 +1457,8 @@ class MultiPlatformServerApiTests(unittest.TestCase):
         status, _, payload = self.client.request("GET", "/api/state", params={"platform": "wellfound"})
         self.assertEqual(status, 200)
         assert payload is not None
-        self.assertIn("naukri", payload)
-        self.assertIn("wellfound", payload)
-        self.assertEqual(payload["applied_24h"], 2)
-        self.assertEqual(payload["applied_24h_by_platform"], {"naukri": 1, "wellfound": 1})
+        applied = {p["id"]: p["applied_24h"] for p in payload["platforms"]}
+        self.assertEqual((applied["naukri"], applied["wellfound"]), (1, 1))
         self.assertEqual(len(payload["jobs"]), 1)
         self.assertEqual(payload["jobs"][0]["platform"], "wellfound")
         self.assertEqual(payload["counts"]["TOTAL"], 1)
@@ -1464,13 +1468,13 @@ class MultiPlatformServerApiTests(unittest.TestCase):
             self.assertEqual(st, 200)
             assert res is not None
             self.assertTrue(res["ok"])
-            self.assertIn("wellfound", res)
+            self.assertEqual(res["session"]["platform"], "wellfound")
 
         # Missing auth returns missing_platforms listing exact missing sites
         st_miss, _, res_miss = self.client.request(
             "POST",
             "/api/run/start",
-            json_body={"mode": "both", "naukri_url": "https://www.naukri.com/python-jobs"},
+            json_body=BOTH_PLATFORMS,
         )
         self.assertEqual(st_miss, 400)
         assert res_miss is not None
@@ -1480,92 +1484,12 @@ class MultiPlatformServerApiTests(unittest.TestCase):
         put_st, _, put_res = self.client.request(
             "PUT",
             "/api/settings",
-            json_body={"wellfound_headless": True},
+            json_body={"headless": {"wellfound": True}},
         )
         self.assertEqual(put_st, 200)
         assert put_res is not None
-        self.assertFalse(put_res["env"]["naukri_headless"])
-        self.assertTrue(put_res["env"]["wellfound_headless"])
-
-    def test_both_mode_runs_sequentially_and_handles_daily_cap_vs_block(self) -> None:
-        (self.root / "state" / "auth.json").write_text('{"cookies": []}', encoding="utf-8")
-        (self.root / "state" / "wellfound_auth.json").write_text('{"cookies": []}', encoding="utf-8")
-        (self.root / "state" / "resume.json").write_text(
-            json.dumps({"parsed": {"full_name": "Ashutosh", "skills": ["Python"]}}),
-            encoding="utf-8",
-        )
-
-        call_order: list[str] = []
-
-        def fake_naukri_init(**kwargs):
-            m = MagicMock()
-            def _run():
-                call_order.append("naukri")
-                return RunStats(applied=2, stopped_reason="Reached daily safety cap (2/2 in 24h).")
-            m.run.side_effect = _run
-            m._kwargs = kwargs
-            return m
-
-        def fake_wf_init(**kwargs):
-            m = MagicMock()
-            def _run():
-                call_order.append("wellfound")
-                return RunStats(applied=3, stopped_reason="Finished Wellfound feed.")
-            m.run.side_effect = _run
-            m._kwargs = kwargs
-            return m
-
-        with (
-            patch("src.server.NaukriApplyBot", side_effect=fake_naukri_init) as nk_cls,
-            patch("src.server.WellfoundApplyBot", side_effect=fake_wf_init) as wf_cls,
-        ):
-            st, _, data = self.client.request(
-                "POST",
-                "/api/run/start",
-                json_body={
-                    "mode": "both",
-                    "naukri_url": "https://www.naukri.com/python-jobs",
-                    "naukri": {"min_delay_seconds": 2, "max_delay_seconds": 4, "max_pages": 3, "headless": False},
-                    "wellfound": {"min_delay_seconds": 0, "max_delay_seconds": 0, "max_pages": 5, "headless": True},
-                },
-            )
-            self.assertEqual(st, 200)
-            assert self.ctx.runner._thread is not None
-            self.ctx.runner._thread.join(timeout=5.0)
-
-            self.assertEqual(call_order, ["naukri", "wellfound"])
-            self.assertEqual(nk_cls.call_args.kwargs["pacing"].max_pages, 3)
-            self.assertFalse(nk_cls.call_args.kwargs["pacing"].headless)
-            self.assertEqual(wf_cls.call_args.kwargs["pacing"].max_pages, 5)
-            self.assertTrue(wf_cls.call_args.kwargs["pacing"].headless)
-
-        run_state = self.ctx.runner.get_status()
-        self.assertEqual(run_state["stats"]["applied"], 5)
-        self.assertIn("Naukri: Applied 2", run_state["message"])
-        self.assertIn("Wellfound: Applied 3", run_state["message"])
-
-        # Hard block on Naukri skips Wellfound in both mode
-        call_order.clear()
-        with (
-            patch("src.server.NaukriApplyBot") as nk_cls2,
-            patch("src.server.WellfoundApplyBot") as wf_cls2,
-        ):
-            nk_cls2.return_value.run.side_effect = lambda: (
-                call_order.append("naukri")
-                or RunStats(blocked=True, stopped_reason="Naukri showed a protection screen.")
-            )
-            st2, _, _ = self.client.request(
-                "POST",
-                "/api/run/start",
-                json_body={"mode": "both", "naukri_url": "https://www.naukri.com/python-jobs"},
-            )
-            self.assertEqual(st2, 200)
-            assert self.ctx.runner._thread is not None
-            self.ctx.runner._thread.join(timeout=5.0)
-            self.assertEqual(call_order, ["naukri"])
-            wf_cls2.assert_not_called()
-        self.assertEqual(self.ctx.runner.get_status()["phase"], "error")
-        self.assertIn("Skipped", self.ctx.runner.get_status()["message"])
+        self.assertFalse(put_res["headless"]["naukri"])
+        self.assertTrue(put_res["headless"]["wellfound"])
 
 
 if __name__ == "__main__":

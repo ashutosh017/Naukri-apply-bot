@@ -19,6 +19,8 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+from src.platforms import get_platform
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -61,7 +63,7 @@ class ParsedResume(BaseModel):
 
 
 class ScreeningDecision(BaseModel):
-    """Structured answer for a Naukri apply sidepanel question."""
+    """Structured answer for an application form question."""
 
     answer: str = Field(
         description=(
@@ -77,8 +79,9 @@ class ScreeningDecision(BaseModel):
             "Single item for radio/select; one or more items for checkboxes."
         ),
     )
-    source: Literal["resume", "guess"] = Field(
+    source: Literal["saved", "resume", "guess"] = Field(
         description=(
+            "'saved' if taken from the candidate's saved answers, "
             "'resume' if directly supported by facts in the candidate resume, "
             "or 'guess' if inferred/estimated because the question is outside the resume."
         )
@@ -388,7 +391,7 @@ def _normalize_decision(
 
 
 class HiringNote(BaseModel):
-    """Short tailored hiring-manager note for required Wellfound note fields."""
+    """Short tailored hiring-manager note for required note fields."""
 
     note: str = Field(
         description=(
@@ -407,6 +410,7 @@ def answer_screening_question(
     platform: str = "naukri",
     job_meta: Mapping[str, Any] | None = None,
     qa_history: list[dict[str, str]] | None = None,
+    saved_answers: list[dict[str, str]] | None = None,
     client: genai.Client | None = None,
     api_key: str | None = None,
     model: str | None = None,
@@ -415,8 +419,7 @@ def answer_screening_question(
     genai_client = _get_client(client=client, api_key=api_key)
     resume_dict = resume.model_dump() if isinstance(resume, BaseModel) else dict(resume)
     cleaned_options = [opt.strip() for opt in (options or []) if opt and opt.strip()]
-    platform_norm = (platform or "naukri").strip().lower()
-    platform_label = "Wellfound" if platform_norm == "wellfound" else "Naukri.com"
+    platform_label = get_platform(platform or "naukri").label
 
     if cleaned_options:
         opts_block = "\n".join(f"- {opt}" for opt in cleaned_options)
@@ -459,15 +462,22 @@ def answer_screening_question(
         else "None yet"
     )
     job_block = json.dumps(dict(job_meta or {}), indent=2, ensure_ascii=False)
+    saved_block = (
+        json.dumps(saved_answers, indent=2, ensure_ascii=False) if saved_answers else "None"
+    )
 
     prompt = (
         f"You are filling out an employer's screening questionnaire on {platform_label} "
         "on behalf of the candidate.\n\n"
         "ANSWERING POLICY:\n"
-        "1. FROM RESUME: Whenever the question asks about information present in the resume "
+        "1. SAVED ANSWERS FIRST: The candidate wrote the SAVED ANSWERS below themselves. When one covers the "
+        "question, even if worded differently, use it over the resume and over any guess, and set source='saved'. "
+        "Convert only its format or unit to fit the field (for example '12 LPA' to '1200000' for a yearly INR "
+        "number field), and never change its meaning.\n"
+        "2. FROM RESUME: Whenever the question asks about information present in the resume "
         "(skills, years of experience, role, projects, education, location, contact details), "
         "answer accurately using the full resume (including raw_text) and set source='resume'.\n"
-        "2. OUT OF RESUME (INTELLIGENT GUESS): Many screening questions ask details NOT written in a resume "
+        "3. OUT OF RESUME (INTELLIGENT GUESS): Many screening questions ask details NOT written in a resume "
         "(e.g., Current/Expected compensation, Notice Period, willingness to relocate, shift/hybrid flexibility, "
         "work authorization, availability to join, or experience with an adjacent tool). "
         "For ANY question not directly in the resume, make a realistic, smart, candidate-favorable guess "
@@ -475,9 +485,12 @@ def answer_screening_question(
         "shown in JOB CONTEXT (for example, USD for $-denominated or US/global remote roles, EUR/GBP for "
         "European/UK roles, and INR/LPA only when the listing specifies India or provides no currency/region signal). "
         "Set source='guess'.\n"
-        "3. NEVER refuse or say 'Not mentioned in resume', 'N/A', or 'Unknown'. Always provide a valid, concrete answer.\n"
-        "4. Stay consistent with PREVIOUS Q&A IN THIS APPLICATION.\n\n"
+        "4. DEMOGRAPHICS (gender, ethnicity, disability, veteran status, etc.): never guess these. If no saved "
+        "answer covers it, choose the 'prefer not to say' style option when there is one.\n"
+        "5. NEVER refuse or say 'Not mentioned in resume', 'N/A', or 'Unknown'. Always provide a valid, concrete answer.\n"
+        "6. Stay consistent with PREVIOUS Q&A IN THIS APPLICATION.\n\n"
         f"{format_rules}\n\n"
+        f"SAVED ANSWERS:\n{saved_block}\n\n"
         f"CANDIDATE PARSED RESUME:\n{json.dumps(resume_dict, indent=2, ensure_ascii=False)}\n\n"
         f"JOB CONTEXT:\n{job_block}\n\n"
         f"PREVIOUS Q&A IN THIS APPLICATION:\n{history_block}\n\n"
@@ -505,19 +518,21 @@ def generate_hiring_note(
     resume: ParsedResume | Mapping[str, Any],
     job_meta: Mapping[str, Any] | None = None,
     prompt_label: str = "",
+    platform: str = "wellfound",
     max_chars: int = 500,
     client: genai.Client | None = None,
     api_key: str | None = None,
     model: str | None = None,
 ) -> str:
-    """Generate a concise 2-3 sentence tailored hiring-manager note for required Wellfound note fields."""
+    """Generate a concise 2-3 sentence tailored hiring-manager note for required note fields."""
     genai_client = _get_client(client=client, api_key=api_key)
     resume_dict = resume.model_dump() if isinstance(resume, BaseModel) else dict(resume)
     job_block = json.dumps(dict(job_meta or {}), indent=2, ensure_ascii=False)
     label_hint = prompt_label.strip() or "Write a short note to the hiring manager."
 
     prompt = (
-        "Write a concise, genuine 2-3 sentence note to the hiring manager for a Wellfound job application.\n\n"
+        "Write a concise, genuine 2-3 sentence note to the hiring manager for a job application "
+        f"on {get_platform(platform).label}.\n\n"
         "RULES:\n"
         "1. Ground every skill, project, and experience claim strictly in the candidate's resume (including raw_text).\n"
         "2. Tie the candidate's background directly to the role/company details in JOB CONTEXT.\n"

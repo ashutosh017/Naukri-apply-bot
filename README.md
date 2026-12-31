@@ -1,39 +1,70 @@
-# Naukri Auto-Apply
+# Auto-Apply Bot
 
-Simple web app that applies to eligible internal Naukri.com jobs from a search URL, skips external websites, and uses the Gemini API to parse your resume and answer sidepanel screening questions (guessing intelligently when a question isn't covered in your resume) — all with human-paced anti-block delays.
+Local web app that applies to jobs on the platforms you select, one platform after another. It uses
+Gemini to read your resume and answer application questions. Jobs that need an external company
+website are skipped.
 
-## Features
+Supported now: **Naukri**, **LinkedIn** (Easy Apply jobs) and **Internshala**, each from a search link
+you paste, and **Wellfound**, which uses your logged-in feed.
 
-- **Naukri Search URL + `localStorage`**: Paste any Naukri search link; saved automatically in browser `localStorage` with recent URLs.
-- **Applies Across Search Pages**: Crawls eligible internal jobs on that search link and ignores jobs that redirect or open external company websites.
-- **Gemini Resume Parser & Sidepanel Q&A**: Upload a resume (`.pdf`, `.docx`, `.doc`, `.txt`, `.md`, `.rtf`) or paste text. Gemini parses it once and answers sidepanel questions from it — or makes smart, consistent guesses for out-of-resume questions (CTC, notice period, relocation, etc.).
-- **Anti-Block Safety Pacing**:
-  - Enforced minimum `2s` floor (`4–8s` default, `2–5s` fast preset) between job applications — never fires rapid bursts.
-  - Natural JD reading pauses and a 20–35s breather every 10 applications.
-  - Daily 24-hour cap (default `40/day`) and immediate stop if Naukri shows a WAF/CAPTCHA screen.
-  - Headed Chromium by default (`HEADLESS=false`) to avoid Akamai headless blocks.
-
-## Setup & Run
+## Setup
 
 ```bash
-# 1. Install dependencies (if not already installed in .venv)
 pip install -r requirements.txt
 playwright install chromium
-
-# 2. Configure Gemini API key in .env (or enter it in the web app Settings)
-cp .env.example .env
-
-# 3. Start the web app
+cp .env.example .env        # add your Gemini API key here, or later in the app
 python app.py --open
 ```
 
-Then in the browser (`http://127.0.0.1:8000`):
-1. Click **Sign in to Naukri**, log in inside the Chromium window, and click **Save Session**.
-2. Upload or paste your **Resume** so Gemini can parse it.
-3. Paste your **Naukri Job Search URL** and click **Start Applying**.
+Then, at `http://127.0.0.1:8000`:
 
-## Running Tests
+1. Upload or paste your **resume**.
+2. Fill in **Saved Answers** (salary, notice period, relocation...). These are used first, then your
+   resume. Gemini guesses the rest, and the job history marks each guess. Guesses also collect under
+   **Needs Review**, where you save the right ones as answers or dismiss them. A guess is never reused
+   until you save it, and clearing the history does not remove it.
+3. Tick the **platforms** to run, and paste a search link where one is asked for.
+4. Click **Start Applying**. If a platform has no saved session, you are asked to sign in first.
+
+## How runs behave
+
+- **Pacing** is set per platform and is 0s by default. It is only the extra gap between jobs: the bot
+  always waits for pages, buttons and forms to load, whatever the pacing.
+- **Daily Cap** and **Max Pages** are also per platform. 0 means no limit.
+- If a session has expired, or a site shows a CAPTCHA or bot check, that platform is skipped, the rest
+  still run, and the result list tells you at the end. The bot never tries to get past a bot check.
+- **Browser** is Visible by default. Hidden browsers are blocked more often.
+
+Job sites may not allow automated applying and can restrict accounts that do it. Low daily caps and a
+few seconds of pacing lower that risk but do not remove it.
+
+## Adding a platform
+
+Ask your coding agent to "add <site> as a platform". It follows
+[`.cursor/skills/add-platform/SKILL.md`](.cursor/skills/add-platform/SKILL.md), which has the template,
+the known problems, and the tests every platform must pass. It will need real pages from the site,
+which you save with:
 
 ```bash
-python -m unittest discover -s tests -v
+.venv/bin/python -m src.capture internshala --url https://internshala.com
+```
+
+This opens a browser and tells you which pages to visit. It never clicks or submits anything, and it
+removes your personal details from what it saves in `state/captures/`.
+
+## Code layout
+
+| Path | What it does |
+|---|---|
+| `src/platforms/` | One module per platform, found automatically |
+| `src/platform_bot.py` | Base class: job loop, waiting, pacing, caps, blocks, recording |
+| `src/form_filler.py` | Finds and fills application form fields |
+| `src/runner.py` | Runs the selected platforms in order |
+| `src/server.py`, `src/static/` | API and web page |
+| `src/store.py`, `state/` | History, sessions, resume, saved answers (not in git) |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
 ```

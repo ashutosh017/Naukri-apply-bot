@@ -5,39 +5,21 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import threading
-import time
-from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import urljoin, urlparse
+from typing import Any
+from urllib.parse import urljoin
 
-from playwright.sync_api import (
-    BrowserContext,
-    Locator,
-    Page,
-    TimeoutError as PlaywrightTimeoutError,
-    sync_playwright,
-)
+from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
 
-from src import gemini_ai
 from src.bot_common import (
-    DEFAULT_USER_AGENT,
-    DEFAULT_VIEWPORT,
-    AnswerFn,
     JobCard,
-    NoteFn,
-    PlatformLoginManager,
     RunStats,
-    SafetyPacing,
-    StatusCallback,
     detect_access_block,
     first_text,
-    human_delay,
-    interruptible_sleep,
     is_element_actionable,
 )
-from src.gemini_ai import ParsedResume
-from src.store import JobStore
+from src.form_filler import click_input_or_label, fill_field, scan_fields
+from src.platform_bot import ApplyKind, ApplyResult, PlatformBot
+from src.platforms.spec import PlatformSpec
 
 logger = logging.getLogger(__name__)
 
@@ -240,20 +222,35 @@ _MAX_ACTIVE_APPLICATIONS_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def is_wellfound_external_url(url: str) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    if parsed.scheme in {"about", "javascript", "data", ""}:
-        return False
-    if not parsed.netloc:
-        return False
-    host = parsed.netloc.lower()
-    return not (host == "wellfound.com" or host.endswith(".wellfound.com"))
+    return SPEC.is_external_url(url)
 
 
 def is_wellfound_login_url(url: str) -> bool:
     lower = (url or "").lower()
     return any(tok in lower for tok in ("/login", "/sign_in", "/signup", "/users/sign_in"))
+
+
+def _is_wellfound_logged_in_url(url: str) -> bool:
+    return (
+        bool(url)
+        and not is_wellfound_external_url(url)
+        and not is_wellfound_login_url(url)
+        and any(seg in url.lower() for seg in ("/jobs", "/home", "/profile", "/messages"))
+    )
+
+
+SPEC = PlatformSpec(
+    id="wellfound",
+    label="Wellfound",
+    hosts=("wellfound.com",),
+    login_url=WELLFOUND_LOGIN_URL,
+    logged_in_check=_is_wellfound_logged_in_url,
+    feed_url=WELLFOUND_JOBS_URL,
+    pages_label="Max Batches",
+    note="No URL needed. Uses your logged-in Wellfound jobs feed and its saved filters.",
+    accent="#93c5fd",
+    order=20,
+)
 
 
 def is_wellfound_login_redirect(page: Page) -> bool:
@@ -343,266 +340,44 @@ def _is_location_dropdown_field(
     return False
 
 
-class WellfoundLoginManager(PlatformLoginManager):
-    """Manages an interactive headed Chromium window for signing into Wellfound."""
-
-    def __init__(self, auth_path: Path) -> None:
-        super().__init__(
-            platform="wellfound",
-            platform_label="Wellfound",
-            login_url=WELLFOUND_LOGIN_URL,
-            auth_path=auth_path,
-            logged_in_check=lambda url: (
-                bool(url)
-                and not is_wellfound_external_url(url)
-                and not is_wellfound_login_url(url)
-                and any(seg in url.lower() for seg in ("/jobs", "/home", "/profile", "/messages"))
-            ),
-        )
 
 
-class WellfoundApplyBot:
+class WellfoundApplyBot(PlatformBot):
     """Applies to native Wellfound jobs from the user's logged-in feed."""
 
-    def __init__(
-        self,
-        *,
-        search_url: str = WELLFOUND_JOBS_URL,
-        resume: ParsedResume | dict[str, Any],
-        store: JobStore,
-        auth_file: Path,
-        api_key: str = "",
-        gemini_model: str = "",
-        pacing: SafetyPacing | None = None,
-        answer_fn: AnswerFn | None = None,
-        note_fn: NoteFn | None = None,
-        stop_event: threading.Event | None = None,
-        sleep_fn: Callable[[float], None] = time.sleep,
-        status_callback: StatusCallback | None = None,
-    ) -> None:
-        self.search_url = (search_url or WELLFOUND_JOBS_URL).strip() or WELLFOUND_JOBS_URL
-        self.resume = resume if isinstance(resume, dict) else resume.model_dump()
-        self.store = store
-        self.auth_file = Path(auth_file)
-        self.pacing = (pacing or SafetyPacing()).normalized()
-        self.stop_event = stop_event or threading.Event()
-        self.sleep_fn = sleep_fn
-        self.status_callback = status_callback
-        self._limit_reached = False
+    spec = SPEC
+    post_click_wait_ms = 500
+    jd_selectors = JD_SNIPPET_SELECTORS
+    salary_selectors = (
+        "[data-test*='salary']",
+        "[data-test*='compensation']",
+        "[class*='salary']",
+        "[class*='compensation']",
+    )
+    location_selectors = ("[data-test*='location']", "[class*='location']")
 
-        model_opt = gemini_model.strip() or None
-        if answer_fn is not None:
-            self.answer_fn = answer_fn
-        else:
-            self.answer_fn = lambda q, opts, ftype, meta, hist: gemini_ai.answer_screening_question(
-                question=q,
-                options=opts,
-                field_type=ftype,
-                platform="wellfound",
-                resume=self.resume,
-                job_meta=meta,
-                qa_history=hist,
-                api_key=api_key or None,
-                model=model_opt,
-            )
+    def open_listing(self, page: Page, stats: RunStats) -> bool:
+        return self._open_feed(page, stats) and self.check_page(page, stats)
 
-        if note_fn is not None:
-            self.note_fn = note_fn
-        else:
-            self.note_fn = lambda meta, label: gemini_ai.generate_hiring_note(
-                resume=self.resume,
-                job_meta=meta,
-                prompt_label=label,
-                api_key=api_key or None,
-                model=model_opt,
-            )
+    def extract_cards(self, page: Page) -> list[JobCard]:
+        return self.extract_cards_from_current_feed(page)
 
-    def _emit(self, **fields: Any) -> None:
-        if self.status_callback is not None:
-            payload = {"platform": "wellfound", **fields}
-            try:
-                self.status_callback(payload)
-            except Exception:  # noqa: BLE001
-                pass
+    def load_more(self, page: Page, cards: list[JobCard]) -> bool:
+        return self._load_more_jobs(page, {card.job_id for card in cards})
 
-    def _interruptible_sleep(self, seconds: float, reason: str) -> bool:
-        return interruptible_sleep(
-            seconds,
-            reason,
-            stop_event=self.stop_event,
-            sleep_fn=self.sleep_fn,
-            emit_fn=self._emit,
-        )
+    def inspect_apply(self, page: Page) -> tuple[ApplyKind, Locator | None]:
+        return self._inspect_apply_button(page)
 
-    def _human_delay(self, label: str = "Waiting safely before next Wellfound job") -> bool:
-        if self.pacing.max_delay_seconds <= 0:
-            return not self.stop_event.is_set()
-        return human_delay(
-            self.pacing,
-            label,
-            stop_event=self.stop_event,
-            sleep_fn=self.sleep_fn,
-            emit_fn=self._emit,
-        )
+    def complete_application(
+        self, page: Page, card: JobCard, job_meta: dict[str, Any]
+    ) -> ApplyResult:
+        return ApplyResult.from_note(*self._handle_apply_modal(page, card, job_meta))
 
-    def run(self) -> RunStats:
-        if not self.auth_file.exists():
-            msg = "Wellfound session not found. Click 'Sign in to Wellfound' first."
-            logger.error(msg)
-            self._emit(phase="error", message=msg)
-            return RunStats(session_valid=False, stopped_reason=msg)
+    def is_login_page(self, page: Page) -> bool:
+        return is_wellfound_login_redirect(page)
 
-        stats = RunStats()
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(
-                headless=self.pacing.headless,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            context = browser.new_context(
-                storage_state=str(self.auth_file),
-                viewport=DEFAULT_VIEWPORT,
-                user_agent=DEFAULT_USER_AGENT,
-            )
-            context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-            )
-            try:
-                stats = self.run_with_context(context)
-            finally:
-                for closer in (context.close, browser.close):
-                    try:
-                        closer()
-                    except Exception:  # noqa: BLE001
-                        pass
-        return stats
-
-    def run_with_context(self, context: BrowserContext) -> RunStats:
-        stats = RunStats()
-        self._limit_reached = False
-        feed_page = context.new_page()
-        try:
-            self._emit(phase="checking_session", message="Opening Wellfound jobs feed...")
-            if not self._open_feed(feed_page, stats):
-                return stats
-
-            seen_in_run: set[str] = set()
-            applied_since_break = 0
-            batch_idx = 0
-
-            while True:
-                if self.stop_event.is_set():
-                    stats.stopped_reason = "Stopped by user."
-                    break
-
-                batch_idx += 1
-                stats.pages_visited += 1
-
-                if is_wellfound_login_redirect(feed_page):
-                    stats.session_valid = False
-                    stats.stopped_reason = (
-                        "Wellfound session expired. Click 'Sign in to Wellfound' to log in again."
-                    )
-                    logger.error(stats.stopped_reason)
-                    return stats
-
-                block = detect_access_block(feed_page, platform_label="Wellfound")
-                if block:
-                    stats.blocked = True
-                    stats.stopped_reason = block
-                    logger.error(block)
-                    return stats
-
-                limit_msg = self._detect_max_active_applications(feed_page)
-                if limit_msg:
-                    self._limit_reached = True
-                    stats.stopped_reason = f"Stopped Wellfound: {limit_msg}"
-                    logger.warning(
-                        "Wellfound active application limit reached on feed (%s); closing automatically.",
-                        limit_msg,
-                    )
-                    return stats
-
-                all_cards = self.extract_cards_from_current_feed(feed_page)
-                new_cards = [c for c in all_cards if c.job_id not in seen_in_run]
-
-                if not all_cards and batch_idx == 1:
-                    stats.stopped_reason = "No job listings found on your Wellfound jobs feed."
-                    logger.info(stats.stopped_reason)
-                    break
-
-                if not new_cards:
-                    stats.stopped_reason = "Reached end of Wellfound jobs feed."
-                    logger.info(stats.stopped_reason)
-                    break
-
-                stats.discovered += len(new_cards)
-                logger.info("Wellfound batch %d: %d new job card(s).", batch_idx, len(new_cards))
-
-                for card in new_cards:
-                    if self.stop_event.is_set():
-                        stats.stopped_reason = "Stopped by user."
-                        return stats
-
-                    seen_in_run.add(card.job_id)
-                    if self.store.should_skip(card.job_id, platform="wellfound"):
-                        stats.skipped_seen += 1
-                        continue
-
-                    applied_24h = self.store.count_applied_last_24h(platform="wellfound")
-                    if (
-                        self.pacing.max_applications_per_day > 0
-                        and applied_24h >= self.pacing.max_applications_per_day
-                    ):
-                        stats.stopped_reason = (
-                            f"Reached Wellfound daily safety cap ({applied_24h}/"
-                            f"{self.pacing.max_applications_per_day} in 24h)."
-                        )
-                        logger.info(stats.stopped_reason)
-                        return stats
-
-                    if self.pacing.max_delay_seconds > 0:
-                        if not self._human_delay("Waiting safely before next Wellfound job"):
-                            stats.stopped_reason = "Stopped by user."
-                            return stats
-
-                    was_applied = self._process_job_card(context, card, stats)
-                    if stats.blocked or not stats.session_valid or self._limit_reached:
-                        return stats
-
-                    if was_applied and self.pacing.batch_pause_max_seconds > 0:
-                        applied_since_break += 1
-                        if applied_since_break >= self.pacing.batch_pause_every:
-                            applied_since_break = 0
-                            if not self._interruptible_sleep(
-                                self.pacing.batch_pause_min_seconds,
-                                "Taking a natural breather on Wellfound",
-                            ):
-                                stats.stopped_reason = "Stopped by user."
-                                return stats
-
-                if self.pacing.max_pages > 0 and batch_idx >= self.pacing.max_pages:
-                    stats.stopped_reason = (
-                        f"Completed {self.pacing.max_pages} Wellfound scroll batch(es)."
-                    )
-                    break
-
-                self._emit(
-                    phase="paginating",
-                    message=f"Loading more Wellfound jobs (batch {batch_idx + 1})...",
-                )
-                prev_ids = {c.job_id for c in all_cards}
-                if not self._load_more_jobs(feed_page, prev_ids):
-                    stats.stopped_reason = "Finished all available jobs on Wellfound feed."
-                    break
-        finally:
-            try:
-                feed_page.close()
-            except Exception:  # noqa: BLE001
-                pass
-
-        if not stats.stopped_reason:
-            stats.stopped_reason = "Finished applying to all eligible Wellfound jobs."
-        return stats
+    def detect_limit(self, page: Page) -> str:
+        return self._detect_max_active_applications(page)
 
     def _open_feed(self, page: Page, stats: RunStats) -> bool:
         try:
@@ -675,9 +450,11 @@ class WellfoundApplyBot:
                 href = (link.get_attribute("href") or "").strip()
                 if not href or not _JOB_ID_FROM_URL_RE.search(href):
                     continue
-                title = link.inner_text(timeout=1_000).strip()
-                if not title:
+                link_text = link.inner_text(timeout=1_000).strip()
+                if not link_text:
                     continue
+                # The whole card is one link, so later lines are location, salary, and badges.
+                title = link_text.splitlines()[0].strip()
                 job_url = urljoin(WELLFOUND_BASE_URL, href)
                 job_id = extract_wellfound_job_id(job_url)
                 if job_id in seen_ids:
@@ -817,351 +594,6 @@ class WellfoundApplyBot:
                 return True
         return False
 
-    def _process_job_card(
-        self,
-        context: BrowserContext,
-        card: JobCard,
-        stats: RunStats,
-    ) -> bool:
-        self._emit(
-            phase="applying",
-            current_job={
-                "job_id": card.job_id,
-                "title": card.title,
-                "company": card.company,
-                "url": card.job_url,
-                "platform": "wellfound",
-            },
-            message=f"[Wellfound] Opening {card.title} @ {card.company}...",
-        )
-
-        if is_wellfound_external_url(card.job_url):
-            self.store.record(
-                platform="wellfound",
-                job_id=card.job_id,
-                title=card.title,
-                company=card.company,
-                url=card.job_url,
-                location=card.location,
-                salary=card.salary,
-                status="SKIPPED_EXTERNAL",
-                detail="Job link points outside wellfound.com.",
-                search_url=self.search_url,
-            )
-            stats.skipped_external += 1
-            return False
-
-        job_page = context.new_page()
-        try:
-            try:
-                job_page.goto(card.job_url, wait_until="domcontentloaded", timeout=35_000)
-                try:
-                    job_page.wait_for_load_state("load", timeout=12_000)
-                except PlaywrightTimeoutError:
-                    pass
-            except Exception as exc:  # noqa: BLE001
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="FAILED",
-                    detail=f"Failed to load Wellfound job page: {exc}",
-                    search_url=self.search_url,
-                )
-                stats.failed += 1
-                return False
-
-            button_kind, apply_btn = self._wait_for_apply_state(job_page, stats)
-            if stats.blocked or not stats.session_valid or self._limit_reached:
-                return False
-
-            if is_wellfound_external_url(job_page.url):
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail=f"Redirected to external website ({job_page.url}).",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                logger.info("Wellfound skipped external redirect: %s @ %s -> %s", card.title, card.company, job_page.url)
-                return False
-
-            if button_kind == "ALREADY_APPLIED":
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="ALREADY_APPLIED",
-                    detail="Already applied on Wellfound.",
-                    search_url=self.search_url,
-                )
-                stats.already_applied += 1
-                logger.info("Wellfound already applied: %s @ %s (%s)", card.title, card.company, job_page.url)
-                return False
-
-            if button_kind == "EXTERNAL":
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail="Requires applying on an external company website.",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                logger.info("Wellfound skipped external: %s @ %s (%s)", card.title, card.company, job_page.url)
-                return False
-
-            if button_kind == "MISSING" or apply_btn is None:
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=card.location,
-                    salary=card.salary,
-                    status="SKIPPED_UNAVAILABLE",
-                    detail="Apply button not available on Wellfound listing.",
-                    search_url=self.search_url,
-                )
-                stats.skipped_unavailable += 1
-                logger.warning(
-                    "Wellfound skipped unavailable (no Apply button after wait): %s @ %s (%s)",
-                    card.title,
-                    card.company,
-                    job_page.url,
-                )
-                return False
-
-            # Update salary/location from detail page if missing on card
-            salary = card.salary or first_text(
-                job_page,
-                ("[data-test*='salary']", "[data-test*='compensation']", "[class*='salary']", "[class*='compensation']"),
-                default="",
-            )
-            location = card.location or first_text(
-                job_page,
-                ("[data-test*='location']", "[class*='location']"),
-                default="",
-            )
-            jd_snippet = first_text(job_page, JD_SNIPPET_SELECTORS, default="")[:2000]
-            job_meta = {
-                "platform": "wellfound",
-                "job_id": card.job_id,
-                "title": card.title,
-                "company": card.company,
-                "salary": salary,
-                "location": location,
-                "jd_excerpt": jd_snippet,
-            }
-
-            pages_before = set(context.pages)
-            try:
-                apply_btn.click(timeout=10_000)
-            except Exception as exc:  # noqa: BLE001
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=location,
-                    salary=salary,
-                    status="FAILED",
-                    detail=f"Could not click Wellfound Apply button: {exc}",
-                    search_url=self.search_url,
-                )
-                stats.failed += 1
-                return False
-
-            job_page.wait_for_timeout(500)
-
-            new_pages = [p for p in context.pages if p not in pages_before]
-            if new_pages:
-                opened_external = False
-                external_dest = ""
-                for new_p in new_pages:
-                    try:
-                        new_p.wait_for_load_state("domcontentloaded", timeout=4_000)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    if is_wellfound_external_url(new_p.url):
-                        opened_external = True
-                        external_dest = new_p.url
-                    try:
-                        new_p.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                if opened_external:
-                    self.store.record(
-                        platform="wellfound",
-                        job_id=card.job_id,
-                        title=card.title,
-                        company=card.company,
-                        url=card.job_url,
-                        location=location,
-                        salary=salary,
-                        status="SKIPPED_EXTERNAL",
-                        detail=f"Apply opened external website ({external_dest}).",
-                        search_url=self.search_url,
-                    )
-                    stats.skipped_external += 1
-                    return False
-
-            if is_wellfound_external_url(job_page.url):
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=location,
-                    salary=salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail=f"Apply redirected to external site ({job_page.url}).",
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                return False
-
-            block = detect_access_block(job_page, platform_label="Wellfound")
-            if block:
-                stats.blocked = True
-                stats.stopped_reason = block
-                return False
-
-            limit_msg = self._detect_max_active_applications(job_page)
-            if limit_msg:
-                self._limit_reached = True
-                stats.stopped_reason = f"Stopped Wellfound: {limit_msg}"
-                logger.warning(
-                    "Wellfound active application limit reached (%s); closing automatically.",
-                    limit_msg,
-                )
-                return False
-
-            applied_ok, qa_log, note = self._handle_apply_modal(job_page, card, job_meta)
-            if note and note.startswith("BLOCKED:"):
-                stats.blocked = True
-                stats.stopped_reason = note[len("BLOCKED:") :].strip()
-                return False
-            if note and note.startswith("LIMIT_REACHED:"):
-                limit_detail = note[len("LIMIT_REACHED:") :].strip() or (
-                    "You've reached the maximum number of active applications."
-                )
-                self._limit_reached = True
-                stats.stopped_reason = f"Stopped Wellfound: {limit_detail}"
-                logger.warning(
-                    "Wellfound active application limit reached (%s); closing automatically.",
-                    limit_detail,
-                )
-                return False
-            if note == "EXTERNAL_REDIRECT":
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=location,
-                    salary=salary,
-                    status="SKIPPED_EXTERNAL",
-                    detail="Redirected to external website during Wellfound apply flow.",
-                    qa=qa_log,
-                    search_url=self.search_url,
-                )
-                stats.skipped_external += 1
-                return False
-            if note and note.startswith("SKIPPED_UNAVAILABLE:"):
-                skip_detail = note[len("SKIPPED_UNAVAILABLE:") :].strip() or (
-                    "Send application button is disabled or not clickable."
-                )
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=location,
-                    salary=salary,
-                    status="SKIPPED_UNAVAILABLE",
-                    detail=skip_detail,
-                    qa=qa_log,
-                    search_url=self.search_url,
-                )
-                stats.skipped_unavailable += 1
-                logger.info(
-                    "Wellfound skipped unavailable: %s @ %s -> %s",
-                    card.title,
-                    card.company,
-                    skip_detail,
-                )
-                return False
-
-            if applied_ok:
-                detail = (
-                    f"Applied on Wellfound ({len(qa_log)} field(s) filled)"
-                    if qa_log
-                    else "Applied on Wellfound (1-click)"
-                )
-                self.store.record(
-                    platform="wellfound",
-                    job_id=card.job_id,
-                    title=card.title,
-                    company=card.company,
-                    url=card.job_url,
-                    location=location,
-                    salary=salary,
-                    status="APPLIED",
-                    detail=detail,
-                    qa=qa_log,
-                    search_url=self.search_url,
-                )
-                stats.applied += 1
-                logger.info("Wellfound applied: %s @ %s (%d fields)", card.title, card.company, len(qa_log))
-                return True
-
-            self.store.record(
-                platform="wellfound",
-                job_id=card.job_id,
-                title=card.title,
-                company=card.company,
-                url=card.job_url,
-                location=location,
-                salary=salary,
-                status="FAILED",
-                detail=note or "Wellfound application confirmation not detected.",
-                qa=qa_log,
-                search_url=self.search_url,
-            )
-            stats.failed += 1
-            logger.warning("Wellfound failed: %s @ %s -> %s", card.title, card.company, note)
-            return False
-        finally:
-            try:
-                job_page.close()
-            except Exception:  # noqa: BLE001
-                pass
-
     def _is_site_chrome(self, loc: Locator) -> bool:
         try:
             return bool(
@@ -1176,56 +608,6 @@ class WellfoundApplyBot:
             )
         except Exception:  # noqa: BLE001
             return False
-
-    def _wait_for_apply_state(
-        self,
-        job_page: Page,
-        stats: RunStats | None = None,
-        timeout_ms: int = 15_000,
-        step_ms: int = 350,
-    ) -> tuple[str, Locator | None]:
-        """Poll until a real Apply / External / Already Applied control renders or timeout elapses."""
-        elapsed = 0
-        while elapsed <= timeout_ms:
-            if self.stop_event.is_set():
-                return "MISSING", None
-
-            if is_wellfound_login_redirect(job_page):
-                if stats is not None:
-                    stats.session_valid = False
-                    stats.stopped_reason = "Wellfound session expired mid-run. Please sign in again."
-                return "MISSING", None
-
-            block = detect_access_block(job_page, platform_label="Wellfound")
-            if block:
-                if stats is not None:
-                    stats.blocked = True
-                    stats.stopped_reason = block
-                return "MISSING", None
-
-            limit_msg = self._detect_max_active_applications(job_page)
-            if limit_msg:
-                self._limit_reached = True
-                if stats is not None:
-                    stats.stopped_reason = f"Stopped Wellfound: {limit_msg}"
-                logger.warning(
-                    "Wellfound active application limit reached (%s); closing automatically.",
-                    limit_msg,
-                )
-                return "MISSING", None
-
-            if is_wellfound_external_url(job_page.url):
-                return "EXTERNAL", None
-
-            button_kind, apply_btn = self._inspect_apply_button(job_page)
-            if button_kind != "MISSING":
-                return button_kind, apply_btn
-
-            if elapsed >= timeout_ms:
-                break
-            job_page.wait_for_timeout(step_ms)
-            elapsed += step_ms
-        return "MISSING", None
 
     def _inspect_apply_button(self, job_page: Page) -> tuple[str, Locator | None]:
         for selector in ALREADY_APPLIED_SELECTORS:
@@ -1365,270 +747,6 @@ class WellfoundApplyBot:
             elapsed += step_ms
         return False, False, None
 
-    def _scan_modal_fields(self, modal: Locator) -> list[dict[str, Any]]:
-        """Single-pass DOM scan of visible inputs, textareas, selects, radios, and checkboxes."""
-        return modal.evaluate(
-            """(root) => {
-                const isVisible = (el) => {
-                    if (!el) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.05) {
-                        return false;
-                    }
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                };
-
-                const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
-
-                const getLabelFor = (el) => {
-                    if (el.id) {
-                        const lbl = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-                        if (lbl) return clean(lbl.textContent);
-                    }
-                    const wrapLabel = el.closest('label');
-                    if (wrapLabel) return clean(wrapLabel.textContent);
-                    if (el.getAttribute('aria-label')) return clean(el.getAttribute('aria-label'));
-                    const fieldWrap = el.closest('fieldset, [data-test*="field"], .field, .form-group, div');
-                    if (fieldWrap) {
-                        const lbl = fieldWrap.querySelector('legend, label, .label, [class*="label"]');
-                        if (lbl && !lbl.contains(el)) return clean(lbl.textContent);
-                    }
-                    const prev = el.previousElementSibling;
-                    if (prev) return clean(prev.textContent);
-                    return clean(el.getAttribute('placeholder') || el.getAttribute('name') || '');
-                };
-
-                const isRequired = (el, labelText) => {
-                    if (el.required || el.getAttribute('aria-required') === 'true' || el.getAttribute('data-required') === 'true') {
-                        return true;
-                    }
-                    const txt = (labelText || '').toLowerCase();
-                    if (txt.includes('optional')) return false;
-                    if (txt.includes('*') || txt.includes('(required)') || txt.endsWith(' required')) return true;
-                    const fieldWrap = el.closest('fieldset, [data-test*="field"], .field, .form-group');
-                    if (fieldWrap) {
-                        const lbl = fieldWrap.querySelector('legend, label, .label, [class*="label"]');
-                        const lt = clean(lbl ? lbl.textContent : '').toLowerCase();
-                        if (lt.includes('optional')) return false;
-                        if (lt.includes('*') || lt.includes('(required)')) return true;
-                    }
-                    return false;
-                };
-
-                const fields = [];
-                const seenRadioGroups = new Set();
-                const seenCheckboxGroups = new Set();
-
-                // Assign stable temp marker so Python can locate exact elements reliably
-                let counter = 0;
-                const tagEl = (el) => {
-                    const id = `wf_f_${counter++}`;
-                    el.setAttribute('data-wf-idx', id);
-                    return id;
-                };
-
-                const nodes = root.querySelectorAll('input, textarea, select');
-                for (const el of nodes) {
-                    if (el.disabled) continue;
-                    const tag = el.tagName.toLowerCase();
-                    const type = (el.getAttribute('type') || '').toLowerCase();
-                    if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'file') continue;
-
-                    if (tag === 'input' && type === 'radio') {
-                        const groupKey = el.name || `radio_${counter}`;
-                        if (seenRadioGroups.has(groupKey)) continue;
-                        seenRadioGroups.add(groupKey);
-
-                        const groupInputs = Array.from(
-                            el.name
-                                ? root.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)
-                                : [el]
-                        ).filter((r) => !r.disabled);
-
-                        const fieldset = el.closest('fieldset, [role="radiogroup"], [data-test*="field"], .field, .form-group');
-                        let qLabel = '';
-                        if (fieldset) {
-                            const legend = fieldset.querySelector('legend, .question, [class*="question"], [class*="label"]');
-                            if (legend) qLabel = clean(legend.textContent);
-                        }
-                        if (!qLabel) qLabel = clean(el.name || 'Choose an option');
-
-                        const options = [];
-                        let alreadySelected = false;
-                        for (const r of groupInputs) {
-                            if (r.checked) alreadySelected = true;
-                            const lbl = (r.id
-                                ? root.querySelector(`label[for="${CSS.escape(r.id)}"]`)
-                                : null) || r.closest('label');
-                            const optText = clean(lbl ? lbl.textContent : r.value);
-                            if (!optText) continue;
-                            const optIdx = tagEl(r);
-                            options.push({ text: optText, value: r.value || '', idx: optIdx });
-                        }
-                        const isInvalid = (el) => {
-                            try {
-                                return el.getAttribute('aria-invalid') === 'true'
-                                    || (typeof el.matches === 'function' && el.matches(':invalid'));
-                            } catch (_) {
-                                return false;
-                            }
-                        };
-                        if (options.length > 0 && !alreadySelected) {
-                            fields.push({
-                                kind: 'radio',
-                                label: qLabel,
-                                placeholder: '',
-                                name: el.name || '',
-                                id: el.id || '',
-                                required: groupInputs.some((r) => isRequired(r, qLabel)),
-                                invalid: groupInputs.some((r) => isInvalid(r)),
-                                value: '',
-                                options,
-                            });
-                        }
-                        continue;
-                    }
-
-                    if (tag === 'input' && type === 'checkbox') {
-                        const groupKey = el.name || `cb_${counter}`;
-                        if (seenCheckboxGroups.has(groupKey)) continue;
-                        seenCheckboxGroups.add(groupKey);
-
-                        const groupInputs = Array.from(
-                            el.name
-                                ? root.querySelectorAll(`input[type="checkbox"][name="${CSS.escape(el.name)}"]`)
-                                : [el]
-                        ).filter((c) => !c.disabled);
-
-                        const fieldset = el.closest('fieldset, [role="group"], [data-test*="field"], .field, .form-group');
-                        let qLabel = '';
-                        if (fieldset) {
-                            const legend = fieldset.querySelector('legend, .question, [class*="question"], [class*="label"]');
-                            if (legend) qLabel = clean(legend.textContent);
-                        }
-                        if (!qLabel) qLabel = getLabelFor(el);
-
-                        const options = [];
-                        let anyChecked = false;
-                        for (const c of groupInputs) {
-                            if (c.checked) anyChecked = true;
-                            const lbl = c.id
-                                ? root.querySelector(`label[for="${CSS.escape(c.id)}"]`)
-                                : c.closest('label');
-                            const optText = clean(lbl ? lbl.textContent : c.value) || qLabel;
-                            const optIdx = tagEl(c);
-                            options.push({ text: optText, idx: optIdx });
-                        }
-                        if (options.length > 0 && !anyChecked) {
-                            fields.push({
-                                kind: 'checkbox',
-                                label: qLabel,
-                                placeholder: '',
-                                name: el.name || '',
-                                id: el.id || '',
-                                required: groupInputs.some((c) => isRequired(c, qLabel)),
-                                invalid: groupInputs.some((c) => {
-                                    try {
-                                        return c.getAttribute('aria-invalid') === 'true'
-                                            || (typeof c.matches === 'function' && c.matches(':invalid'));
-                                    } catch (_) {
-                                        return false;
-                                    }
-                                }),
-                                value: '',
-                                options,
-                            });
-                        }
-                        continue;
-                    }
-
-                    if (!isVisible(el)) continue;
-
-                    const label = getLabelFor(el);
-                    const required = isRequired(el, label);
-                    const idx = tagEl(el);
-                    const role = (el.getAttribute('role') || '').toLowerCase();
-                    const ariaAutocomplete = (el.getAttribute('aria-autocomplete') || '').toLowerCase();
-                    const selectCtrl = el.closest(
-                        '[class*="select__control" i], [class*="-control"], [class*="select" i], [role="combobox"], [data-test*="select" i]'
-                    );
-                    const isSelectInput = Boolean(
-                        /^react-select/i.test(el.id || '') ||
-                        role === 'combobox' ||
-                        ariaAutocomplete === 'list' ||
-                        el.hasAttribute('aria-controls') ||
-                        (tag === 'input' && type === 'text' && selectCtrl)
-                    );
-                    const containerText = selectCtrl ? clean(selectCtrl.textContent).slice(0, 140) : '';
-
-                    const isFieldInvalid = (() => {
-                        try {
-                            return el.getAttribute('aria-invalid') === 'true'
-                                || (typeof el.matches === 'function' && el.matches(':invalid'));
-                        } catch (_) {
-                            return false;
-                        }
-                    })();
-
-                    if (tag === 'select') {
-                        const opts = Array.from(el.options)
-                            .map((o) => clean(o.textContent))
-                            .filter((t) => t && !/^select\b|^choose\b|^--/i.test(t));
-                        fields.push({
-                            kind: 'select',
-                            idx,
-                            label,
-                            placeholder: '',
-                            name: el.name || '',
-                            id: el.id || '',
-                            required,
-                            invalid: isFieldInvalid,
-                            value: el.value || '',
-                            options: opts.map((t) => ({ text: t, idx })),
-                            isSelectInput: true,
-                            containerText,
-                        });
-                    } else if (tag === 'textarea') {
-                        fields.push({
-                            kind: 'textarea',
-                            idx,
-                            label,
-                            placeholder: el.getAttribute('placeholder') || '',
-                            name: el.name || '',
-                            id: el.id || '',
-                            required,
-                            invalid: isFieldInvalid,
-                            value: clean(el.value || ''),
-                            options: [],
-                            isSelectInput: false,
-                            containerText: '',
-                        });
-                    } else {
-                        const inputMode = (el.getAttribute('inputmode') || '').toLowerCase();
-                        const kind = (type === 'number' || inputMode === 'numeric' || inputMode === 'decimal')
-                            ? 'number'
-                            : 'text';
-                        fields.push({
-                            kind,
-                            idx,
-                            label,
-                            placeholder: el.getAttribute('placeholder') || '',
-                            name: el.name || '',
-                            id: el.id || '',
-                            required,
-                            invalid: isFieldInvalid,
-                            value: clean(el.value || ''),
-                            options: [],
-                            isSelectInput,
-                            containerText,
-                        });
-                    }
-                }
-                return fields;
-            }"""
-        )
-
     def _find_modal_submit(
         self,
         scope: Locator | Page,
@@ -1748,7 +866,7 @@ class WellfoundApplyBot:
 
             active_modal = self._find_modal(job_page) or active_modal
             try:
-                fields = self._scan_modal_fields(active_modal)
+                fields = scan_fields(active_modal)
             except Exception:  # noqa: BLE001
                 fields = []
             submit_btn = self._find_modal_submit(active_modal)
@@ -1878,35 +996,6 @@ class WellfoundApplyBot:
             seen_buttons,
         )
         return "NOT_FOUND", "Could not find submit button in Wellfound modal."
-
-    def _click_input_or_label(self, input_loc: Locator) -> None:
-        try:
-            input_loc.check(timeout=2_500, force=True)
-            return
-        except Exception:  # noqa: BLE001
-            pass
-
-        # Custom-styled Wellfound radios/checkboxes (e.g. qualification.location.action)
-        # often position the native <input> outside the viewport while keeping the <label> visible.
-        input_loc.evaluate(
-            """(el) => {
-                if (el.id) {
-                    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-                    if (lbl) {
-                        lbl.scrollIntoView({ block: 'center' });
-                        lbl.click();
-                        if (el.checked) return;
-                    }
-                }
-                const wrap = el.closest('label');
-                if (wrap) {
-                    wrap.scrollIntoView({ block: 'center' });
-                    wrap.click();
-                    if (el.checked) return;
-                }
-                el.click();
-            }"""
-        )
 
     def _click_first_dropdown_option(
         self,
@@ -2270,7 +1359,7 @@ class WellfoundApplyBot:
                 if relocate_opt is not None:
                     target_loc = modal.locator(f"[data-wf-idx='{relocate_opt['idx']}']").first
                     try:
-                        self._click_input_or_label(target_loc)
+                        click_input_or_label(target_loc)
                     except Exception as exc:  # noqa: BLE001
                         return handled_location_pref, picked_location, f"Could not fill field '{label}': {exc}"
                     handled_location_pref = True
@@ -2378,46 +1467,7 @@ class WellfoundApplyBot:
             )
 
             try:
-                if kind == "radio" and options_raw:
-                    target = (
-                        decision.selected_options[0] if decision.selected_options else decision.answer
-                    ).strip().lower()
-                    chosen_idx = options_raw[0]["idx"]
-                    for opt in options_raw:
-                        if opt["text"].strip().lower() == target:
-                            chosen_idx = opt["idx"]
-                            break
-                    target_loc = modal.locator(f"[data-wf-idx='{chosen_idx}']").first
-                    self._click_input_or_label(target_loc)
-
-                elif kind == "checkbox" and options_raw:
-                    targets = {
-                        opt.strip().lower()
-                        for opt in (decision.selected_options or [decision.answer])
-                        if opt and opt.strip()
-                    }
-                    checked_any = False
-                    for opt in options_raw:
-                        if opt["text"].strip().lower() in targets:
-                            cb_loc = modal.locator(f"[data-wf-idx='{opt['idx']}']").first
-                            self._click_input_or_label(cb_loc)
-                            checked_any = True
-                    if not checked_any:
-                        cb_loc = modal.locator(f"[data-wf-idx='{options_raw[0]['idx']}']").first
-                        self._click_input_or_label(cb_loc)
-
-                elif kind == "select":
-                    sel_loc = modal.locator(f"[data-wf-idx='{field['idx']}']").first
-                    target = decision.selected_options[0] if decision.selected_options else decision.answer
-                    try:
-                        sel_loc.select_option(label=target)
-                    except Exception:  # noqa: BLE001
-                        if options_raw:
-                            sel_loc.select_option(label=options_raw[0]["text"])
-
-                else:
-                    inp_loc = modal.locator(f"[data-wf-idx='{field['idx']}']").first
-                    inp_loc.fill(decision.answer, timeout=5_000)
+                fill_field(modal, field, decision)
             except Exception as exc:  # noqa: BLE001
                 return handled_location_pref, picked_location, f"Could not fill field '{label}': {exc}"
 
@@ -2446,7 +1496,7 @@ class WellfoundApplyBot:
         if confirmed:
             return True, qa_log, None
         if modal is None:
-            return False, qa_log, "Wellfound application modal did not open."
+            return False, qa_log, "NOT_OPENED:Wellfound application modal did not open."
 
         ready_state, modal, fields, ready_detail = self._wait_for_modal_ready(job_page, modal)
         if ready_state == "STOPPED":
@@ -2460,7 +1510,7 @@ class WellfoundApplyBot:
         if ready_state == "DISABLED":
             return False, qa_log, f"SKIPPED_UNAVAILABLE:{ready_detail}"
 
-        self._emit(
+        self.emit(
             phase="answering",
             current_job={
                 "job_id": card.job_id,
@@ -2590,7 +1640,7 @@ class WellfoundApplyBot:
             if attempt == 0:
                 modal = active_modal
                 try:
-                    rescanned = self._scan_modal_fields(modal)
+                    rescanned = scan_fields(modal)
                 except Exception:  # noqa: BLE001
                     rescanned = []
                 unfilled_required = [
