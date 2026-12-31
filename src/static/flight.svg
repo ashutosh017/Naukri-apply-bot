@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 180" fill="none">
+  <defs>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".45" stop-color="white"/>
+    </linearGradient>
+    <mask id="horizon">
+      <rect width="520" height="180" fill="url(#fade)"/>
+    </mask>
+    <linearGradient id="wing" x2=".85" y2="1">
+      <stop stop-color="#66acff"/>
+      <stop offset=".64" stop-color="#3879ff"/>
+      <stop offset="1" stop-color="#1f55ef"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="1" y2=".25">
+      <stop stop-color="#1539b4"/>
+      <stop offset="1" stop-color="#255bf3"/>
+    </linearGradient>
+    <linearGradient id="near" x2="1" y2=".2">
+      <stop stop-color="#b7d5ff"/>
+      <stop offset="1" stop-color="#80acf9"/>
+    </linearGradient>
+  </defs>
+  <g fill="white" opacity=".84">
+    <path d="M37 70q5-11 19-10a23 23 0 0 1 44 2q13-3 19 8z"/>
+    <path d="M159 39q5-6 12-5a15 15 0 0 1 29 2q7-2 11 3z" opacity=".7"/>
+    <path d="M391 85q5-10 17-9 6-23 30-14a33 33 0 0 1 63 2q11-5 19 0v21z"/>
+    <path d="M241 132q3-8 17-8a22 22 0 0 1 40 3q10-2 16 5z" opacity=".7"/>
+    <path d="M125 95q1 6 6 6-5 1-6 7-1-6-6-7 5 0 6-6M249 26q1 7 7 8-6 1-7 8-1-7-7-8 6-1 7-8M414 28q1 9 9 10-8 1-9 10-1-9-9-10 8-1 9-10"/>
+  </g>
+  <g mask="url(#horizon)">
+    <path fill="#d2e5ff" d="M0 156l73-20 28 3 42-11 63 15 37-8 49 7 72-26 17 3 44-18 16 2 48-17 31-4v98H0z"/>
+    <path fill="#bcd8ff" d="M0 175l68-17 36-4 33-13 24 4 39-12 49 16 33 1 39-12 37-3 48-13 22 1 53-25 15 2 24-10v90H0z"/>
+    <path fill="#aacbfc" d="M89 180l99-18 32-2 42-11 26-3 50 6 34-14 40-7 56-18 30-3 22-7v77z"/>
+    <path fill="url(#near)" d="M219 180q44-14 81-17t69-11q15-4 42-5t70-18l39-7v58z"/>
+    <path fill="#6898ed" opacity=".65" d="M374 180q38-14 64-14t82-18v32z"/>
+  </g>
+  <path stroke="#4a84ee" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 6"
+        d="M10 130c53 18 132 6 166-27 32-31-11-61-26-31-20 41 57 64 132 12"/>
+  <g stroke-linejoin="round">
+    <path fill="url(#fold)" stroke="#2454d8" stroke-width="2" d="M281 70l101-44-85 84z"/>
+    <path fill="#80b1ff" d="M297 111l12-34 74-52z"/>
+    <path fill="url(#wing)" stroke="#3879f3" stroke-width="2" d="M243 55l139-30-100 46z"/>
+    <path fill="url(#wing)" stroke="#2863f6" stroke-width="2" d="M306 80l76-55-31 87z"/>
+    <path fill="white" opacity=".6" d="M244 55l138-30-104 25zM305 80l77-55-73 57z"/>
+  </g>
+</svg>

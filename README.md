@@ -12,6 +12,8 @@ you paste, and **Wellfound**, which uses your logged-in feed.
 ```bash
 pip install -r requirements.txt
 playwright install chromium
+npm --prefix frontend install
+npm --prefix frontend run build   # builds the web page; needs Node.js 20.19+ or 22.12+
 cp .env.example .env        # add your Gemini API key here, or later in the app
 python app.py --open
 ```
@@ -60,11 +62,22 @@ removes your personal details from what it saves in `state/captures/`.
 | `src/platform_bot.py` | Base class: job loop, waiting, pacing, caps, blocks, recording |
 | `src/form_filler.py` | Finds and fills application form fields |
 | `src/runner.py` | Runs the selected platforms in order |
-| `src/server.py`, `src/static/` | API and web page |
+| `src/server.py` | API, and serves the built web page from `frontend/dist/` |
+| `frontend/` | Web page: React, TypeScript and Tailwind CSS, built with Vite |
 | `src/store.py`, `state/` | History, sessions, resume, saved answers (not in git) |
+
+## Changing the web page
+
+The source is in `frontend/src/`. Run the build again after a change, or use the dev server, which
+reloads the page as you edit and sends API calls to `python app.py` on port 8000:
+
+```bash
+npm --prefix frontend run dev
+```
 
 ## Tests
 
 ```bash
+npm --prefix frontend run build   # the browser tests use the built page, and are skipped without it
 python -m unittest discover -s tests
 ```

@@ -1,0 +1,146 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Colours are CSS variables so one set of utilities serves both themes. */
+:root {
+  color-scheme: light;
+  --canvas: #f7f7f6;
+  --surface: #ffffff;
+  --subtle: #f4f4f3;
+  --line: #e7e7e4;
+  --line-strong: #d3d3cf;
+  --fg: #18181b;
+  --muted: #56565d;
+  --faint: #6e6e76;
+  --primary: #2f5bf0;
+  --primary-hover: #234bd6;
+  --accent: #2450dc;
+  --success: #06754b;
+  --success-soft: #e4f6ec;
+  --warning: #8a4f0a;
+  --warning-soft: #fdf1d3;
+  --danger: #b3232f;
+  --danger-soft: #fdecee;
+  --danger-solid: #cf2a3c;
+  --danger-solid-hover: #b32233;
+}
+
+.dark {
+  color-scheme: dark;
+  --canvas: #0c0c0d;
+  --surface: #141416;
+  --subtle: #1c1c1f;
+  --line: #27272b;
+  --line-strong: #3a3a40;
+  --fg: #ededef;
+  --muted: #a6a6ad;
+  --faint: #85858d;
+  --primary: #3d63f5;
+  --primary-hover: #5277ff;
+  --accent: #93acff;
+  --success: #5fe0a0;
+  --success-soft: #10291e;
+  --warning: #f7c35f;
+  --warning-soft: #30240c;
+  --danger: #ff8f96;
+  --danger-soft: #38161a;
+}
+
+@theme inline {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-subtle: var(--subtle);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-accent: var(--accent);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-solid: var(--danger-solid);
+  --color-danger-solid-hover: var(--danger-solid-hover);
+
+  --animate-pop-in: pop-in 0.15s ease-out;
+  --animate-fade-in: fade-in 0.2s ease-out;
+
+  @keyframes pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+  }
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--line);
+  }
+
+  body {
+    @apply bg-canvas font-sans text-sm text-fg antialiased;
+    min-height: 100dvh;
+  }
+
+  body:has(dialog[open]) {
+    overflow: hidden;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  summary,
+  label:has(input[type="checkbox"]) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  ::placeholder {
+    color: var(--faint);
+    opacity: 1;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--primary) 25%, transparent);
+  }
+
+  /* The marker is replaced by a chevron that each summary draws itself. */
+  summary {
+    list-style: none;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

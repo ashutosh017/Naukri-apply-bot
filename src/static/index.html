@@ -3,249 +3,223 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Auto-Apply Bot</title>
+    <title>Dashboard · AutoApply</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <div class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <div>
-            <h1>Auto-Apply Bot</h1>
-            <p class="subtitle" id="platformSubtitle">Loading platforms…</p>
+    <header class="topbar">
+      <div class="shell topbar-inner">
+        <a class="brand" href="#dashboard" aria-label="AutoApply dashboard">
+          <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+            <path fill="#255ff5" d="M1 13 35 2 25 34 14 24 31 6 10 20z"/>
+            <path fill="#133cad" d="m10 20 21-14-17 18-3 7z"/>
+            <path fill="#85b4ff" d="m11 31 3-7 4 3z"/>
+          </svg>
+          AutoApply
+        </a>
+        <nav aria-label="Main">
+          <a href="#dashboard" aria-current="page"><svg class="icon"><use href="/icons.svg#grid"/></svg>Dashboard</a>
+          <a href="#history"><svg class="icon"><use href="/icons.svg#history"/></svg>Job history</a>
+          <a href="#logs"><svg class="icon"><use href="/icons.svg#activity"/></svg>Activity logs</a>
+        </nav>
+        <button id="btnToggleSettings" class="settings-toggle" aria-haspopup="dialog" title="Gemini settings">
+          <span class="dot" id="geminiDot"></span>
+          <span id="geminiBtnText">Checking Gemini…</span>
+          <svg class="icon"><use href="/icons.svg#settings"/></svg>
+          <span class="sr-only">Gemini settings</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="toastBanner" class="toast hidden" role="status"></div>
+    <main class="shell">
+      <div id="connectionError" class="notice error hidden" role="alert">
+        Dashboard updates paused. Reconnecting to the local server…
+      </div>
+      <section class="overview" id="overview">
+        <h1 id="overviewTitle">Application overview</h1>
+        <div class="stats-row">
+          <div class="stat">
+            <strong id="statApplied">—</strong>
+            <span><svg class="icon"><use href="/icons.svg#applied"/></svg>Total applied</span>
+          </div>
+          <div class="stat">
+            <strong id="statAlready">—</strong>
+            <span><svg class="icon"><use href="/icons.svg#duplicate"/></svg>Already applied</span>
+          </div>
+          <div class="stat">
+            <strong id="statExternal">—</strong>
+            <span><svg class="icon"><use href="/icons.svg#external"/></svg>External skipped</span>
+          </div>
+          <div class="stat">
+            <strong id="statFailed">—</strong>
+            <span><svg class="icon"><use href="/icons.svg#failed"/></svg>Failed</span>
           </div>
         </div>
-
-        <div class="topbar-actions">
-          <button id="btnToggleSettings" type="button" class="btn btn-secondary btn-sm">
-            <span class="dot" id="geminiDot"></span>
-            <span id="geminiBtnText">Gemini Settings</span>
-          </button>
-        </div>
-      </header>
-
-      <section id="settingsDrawer" class="card settings-drawer hidden" aria-label="Gemini settings">
-        <div class="card-head">
-          <h2>Gemini Settings</h2>
-          <button id="btnCloseSettings" type="button" class="btn btn-ghost btn-sm">Close</button>
-        </div>
-        <form id="settingsForm" class="settings-grid">
-          <label class="field">
-            <span>Gemini API Key <small id="geminiMaskedHint" class="muted"></small></span>
-            <input
-              id="inputGeminiKey"
-              type="password"
-              autocomplete="off"
-              placeholder="Paste new key to update (leave blank to keep existing)"
-            />
-          </label>
-          <label class="field">
-            <span>Gemini Model</span>
-            <input id="inputGeminiModel" type="text" placeholder="gemini-3.5-flash-lite" />
-          </label>
-          <div class="settings-actions">
-            <button type="submit" class="btn btn-primary">Save Settings</button>
-          </div>
-        </form>
       </section>
 
-      <div id="toastBanner" class="toast hidden" role="status" aria-live="polite"></div>
-
-      <main class="grid-main">
-        <!-- Left/Top Primary Workflow -->
+      <div id="dashboardPage" class="grid-main">
         <section class="card launch-card">
           <div class="card-head">
-            <div>
-              <h2>Run Configuration</h2>
-              <p class="card-desc">
-                Select one or more platforms. They run one after another, and jobs that need an external company site are skipped.
-              </p>
-            </div>
+            <h2><svg class="icon"><use href="/icons.svg#sliders"/></svg>Run configuration</h2>
+            <button id="btnStartRun" form="launchForm" class="btn btn-primary" disabled>
+              <svg class="icon"><use href="/icons.svg#play"/></svg>Start applying
+            </button>
+            <button id="btnStopRun" class="btn btn-danger hidden">
+              <svg class="icon"><use href="/icons.svg#stop"/></svg>Stop run
+            </button>
           </div>
-
-          <form id="launchForm" class="launch-form" novalidate>
-            <div id="platformList" class="platform-list"></div>
-
-            <div id="pendingLoginBanner" class="pending-banner hidden" role="status">
-              <span id="pendingLoginText"></span>
-            </div>
-
-            <div class="run-actions">
-              <button id="btnStartRun" type="submit" class="btn btn-primary btn-lg">
-                Start Applying
-              </button>
-              <button id="btnStopRun" type="button" class="btn btn-danger btn-lg hidden">
-                Stop Run
-              </button>
-            </div>
-          </form>
-
-          <!-- Unified Live Run Strip -->
+          <p class="card-desc">Platforms run one at a time. Jobs on external sites are skipped.</p>
           <div id="liveRunStrip" class="live-strip hidden">
             <div class="live-top">
-              <div class="live-title">
-                <span id="liveSpinner" class="spinner"></span>
-                <span id="livePlatformBadge" class="badge hidden"></span>
-                <span id="liveMessage">Preparing browser…</span>
-              </div>
-              <span id="liveCountdown" class="mono live-timer"></span>
+              <span id="liveSpinner" class="spinner"></span>
+              <span id="livePlatformBadge" class="badge hidden"></span>
+              <span id="liveMessage" role="status"></span>
+              <span id="liveCountdown"></span>
             </div>
             <div id="liveProgressTrack" class="progress-track hidden">
               <div id="liveProgressFill" class="progress-fill"></div>
             </div>
             <ul id="runResults" class="run-results hidden"></ul>
           </div>
-        </section>
-
-        <div class="side-column">
-        <!-- Shared Resume Section -->
-        <section class="card resume-card">
-          <div class="card-head">
-            <div>
-              <h2>Resume</h2>
-              <p class="card-desc">
-                Shared across all platforms. Parsed once with Gemini.
-              </p>
+          <form id="launchForm" novalidate>
+            <div id="pendingLoginBanner" class="notice hidden" role="status">
+              <span id="pendingLoginText"></span>
             </div>
-            <div class="btn-group">
-              <button id="btnTogglePaste" type="button" class="btn btn-secondary btn-sm">Paste Text</button>
-              <button id="btnClearResume" type="button" class="btn btn-ghost btn-sm hidden">Clear</button>
-            </div>
-          </div>
-
-          <div id="resumeUploadZone" class="dropzone" tabindex="0">
-            <input
-              id="inputResumeFile"
-              type="file"
-              accept=".pdf,.docx,.doc,.txt,.md,.rtf"
-              class="sr-only"
-            />
-            <div class="dropzone-body">
-              <p class="drop-title">Drop your resume here or <button id="btnBrowseResume" type="button" class="link-btn">choose a file</button></p>
-              <p class="muted">Supports PDF, DOCX, DOC, RTF, TXT, MD (up to 10 MB)</p>
-            </div>
-          </div>
-
-          <div id="resumePasteBox" class="paste-box hidden">
-            <textarea
-              id="inputResumeText"
-              rows="6"
-              placeholder="Paste your full resume text here…"
-            ></textarea>
-            <div class="paste-actions">
-              <button id="btnParseText" type="button" class="btn btn-primary">Parse Resume with Gemini</button>
-            </div>
-          </div>
-
-          <div id="resumeParsingRow" class="parsing-row hidden">
-            <span class="spinner"></span>
-            <span>Parsing resume with Gemini…</span>
-          </div>
-
-          <div id="resumeSummaryCard" class="resume-summary hidden">
-            <div class="resume-summary-top">
-              <div>
-                <strong id="resName">Candidate</strong>
-                <span id="resRole" class="muted"></span>
-              </div>
-              <span id="resMeta" class="badge badge-green">Ready</span>
-            </div>
-            <p id="resSummary" class="res-blurb"></p>
-            <div id="resSkills" class="skill-chips"></div>
-          </div>
-        </section>
-
-        <!-- Guessed answers waiting for review -->
-        <section id="guessesCard" class="card guesses-card hidden">
-          <div class="card-head">
-            <div>
-              <h2>Needs Review <span id="guessesCount" class="badge badge-amber"></span></h2>
-              <p class="card-desc">
-                Gemini guessed these answers. Correct and save the ones you want reused, and dismiss the rest.
-              </p>
-            </div>
-          </div>
-          <div id="guessesList" class="guesses-list"></div>
-        </section>
-
-        <!-- Saved answers -->
-        <section class="card answers-card">
-          <div class="card-head">
-            <div>
-              <h2>Saved Answers</h2>
-              <p class="card-desc">
-                Used before the resume, on every platform. Anything left blank is guessed by Gemini.
-              </p>
-            </div>
-            <button id="btnAddAnswer" type="button" class="btn btn-secondary btn-sm">Add Question</button>
-          </div>
-          <form id="answersForm">
-            <div id="answersList" class="answers-list"></div>
-            <div class="settings-actions">
-              <button id="btnSaveAnswers" type="submit" class="btn btn-primary btn-sm">Save Answers</button>
+            <div id="platformList" class="platform-list">
+              <p class="muted">Loading platforms…</p>
             </div>
           </form>
         </section>
-        </div>
-      </main>
 
-      <!-- Stats & Job History -->
-      <section class="card history-card">
+        <aside class="side-column" aria-label="Application details">
+          <section class="card resume-card">
+            <div class="card-head">
+              <h2><svg class="icon"><use href="/icons.svg#file"/></svg>Resume</h2>
+              <button id="btnTogglePaste" class="btn btn-sm" aria-expanded="false" aria-controls="resumePasteBox">
+                <svg class="icon"><use href="/icons.svg#clipboard"/></svg>Paste text
+              </button>
+            </div>
+            <p class="card-desc">Parsed by Gemini and shared across platforms.</p>
+            <input id="inputResumeFile" type="file" accept=".pdf,.docx,.doc,.txt,.md,.rtf" hidden />
+            <div id="resumeSummaryCard" class="resume-summary hidden">
+              <div class="file-row">
+                <svg class="icon"><use href="/icons.svg#file"/></svg>
+                <strong id="resMeta"></strong>
+                <span class="badge badge-green">Ready</span>
+              </div>
+              <strong id="resName"></strong>
+              <div id="resRole" class="muted"></div>
+              <details>
+                <summary>Resume details</summary>
+                <p id="resSummary"></p>
+                <div id="resSkills" class="skill-chips"></div>
+              </details>
+            </div>
+            <div class="upload-actions">
+              <button id="resumeUploadZone" class="dropzone">
+                <svg class="icon"><use href="/icons.svg#upload"/></svg>
+                <span class="upload-prompt">Drop your resume here or <b>browse</b></span>
+                <span class="upload-formats">PDF, DOCX, DOC, RTF, TXT or MD · Up to 10 MB</span>
+                <span class="replace-prompt">Replace resume</span>
+              </button>
+              <button id="btnClearResume" class="btn btn-ghost btn-sm hidden">Clear</button>
+            </div>
+            <div id="resumePasteBox" class="paste-box hidden">
+              <textarea id="inputResumeText" rows="5" aria-label="Resume text" placeholder="Paste your full resume text here…"></textarea>
+              <button id="btnParseText" class="btn btn-primary btn-sm">Parse with Gemini</button>
+            </div>
+            <div id="resumeParsingRow" class="parsing-row hidden" role="status">
+              <span class="spinner"></span>Parsing resume with Gemini…
+            </div>
+          </section>
+
+          <details id="guessesCard" class="card guesses-card hidden">
+            <summary>Needs review <span id="guessesCount" class="badge badge-amber"></span></summary>
+            <p class="card-desc">Check Gemini’s guesses. Save answers to reuse them or dismiss them.</p>
+            <div id="guessesList" class="guesses-list"></div>
+          </details>
+
+          <section class="card answers-card">
+            <div class="card-head">
+              <h2><svg class="icon"><use href="/icons.svg#answers"/></svg>Saved answers</h2>
+              <button id="btnQuickAdd" class="btn btn-sm" aria-haspopup="dialog" disabled>
+                <svg class="icon"><use href="/icons.svg#plus"/></svg>Add
+              </button>
+            </div>
+            <p class="card-desc">Used before your resume on every platform.</p>
+            <dl id="answersPreview"></dl>
+            <button id="btnManageAnswers" class="manage-answers" aria-haspopup="dialog" disabled>
+              Manage answers <svg class="icon"><use href="/icons.svg#arrow"/></svg>
+            </button>
+          </section>
+        </aside>
+      </div>
+
+      <section class="card history-card hidden" id="historyPage">
+        <div class="card-head">
+          <h2>Applied in the last 24 hours</h2>
+          <button id="btnClearHistory" class="btn btn-sm">Clear history</button>
+        </div>
         <div id="platformStats" class="platform-stats"></div>
-        <div class="stats-row">
-          <div class="stat-box">
-            <span class="stat-label">Total Applied</span>
-            <strong id="statApplied" class="stat-val">0</strong>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">External</span>
-            <strong id="statExternal" class="stat-val accent-amber">0</strong>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">Already Applied</span>
-            <strong id="statAlready" class="stat-val">0</strong>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">Failed</span>
-            <strong id="statFailed" class="stat-val accent-red">0</strong>
-          </div>
-        </div>
-
         <div class="toolbar">
-          <div class="toolbar-filters">
-            <div class="filter-pills" id="platformFilterPills" role="tablist" aria-label="Filter by platform">
-            </div>
-
-            <div class="filter-pills" id="filterPills" role="tablist" aria-label="Filter by status">
-              <button type="button" class="pill active" data-status="ALL">All</button>
-              <button type="button" class="pill" data-status="APPLIED">Applied</button>
-              <button type="button" class="pill" data-status="SKIPPED_EXTERNAL">External</button>
-              <button type="button" class="pill" data-status="ALREADY_APPLIED">Already Applied</button>
-              <button type="button" class="pill" data-status="FAILED">Failed</button>
-            </div>
-          </div>
-
-          <div class="toolbar-right">
-            <input id="inputSearchJobs" type="search" placeholder="Filter by title or company…" />
-            <button id="btnClearHistory" type="button" class="btn btn-ghost btn-sm">Clear History</button>
-          </div>
+          <label class="search-field">
+            <svg class="icon"><use href="/icons.svg#search"/></svg>
+            <input id="inputSearchJobs" type="search" placeholder="Search by title or company" aria-label="Search by title or company" />
+          </label>
+          <select id="platformFilter" aria-label="Filter by platform">
+            <option value="ALL">All platforms</option>
+          </select>
+          <select id="statusFilter" aria-label="Filter by status">
+            <option value="ALL">All statuses</option>
+            <option value="APPLIED">Applied</option>
+            <option value="ALREADY_APPLIED">Already applied</option>
+            <option value="SKIPPED_EXTERNAL">External skipped</option>
+            <option value="SKIPPED_UNAVAILABLE">Unavailable</option>
+            <option value="FAILED">Failed</option>
+          </select>
         </div>
-
-        <div id="jobsList" class="jobs-list">
-          <div class="empty-state">No jobs processed yet.</div>
-        </div>
+        <div id="jobsList" class="jobs-list"></div>
       </section>
 
-      <!-- Collapsible Runner Logs -->
-      <section class="card logs-card">
-        <button id="btnToggleLogs" type="button" class="logs-toggle">
-          <span>Activity Logs</span>
-          <span id="logsChevron" class="muted">Show</span>
-        </button>
-        <pre id="logsOutput" class="logs-pre hidden"></pre>
+      <section class="card hidden" id="logsPage">
+        <div class="card-head">
+          <h1>Activity logs</h1>
+          <a href="#dashboard" class="btn btn-sm">Back to dashboard</a>
+        </div>
+        <pre id="logsOutput" class="logs-pre" tabindex="0"></pre>
       </section>
-    </div>
+    </main>
 
+    <dialog id="settingsDrawer" class="card" aria-labelledby="settingsTitle">
+      <div class="card-head">
+        <h2 id="settingsTitle">Gemini settings</h2>
+        <button data-close class="btn btn-ghost" aria-label="Close settings"><svg class="icon"><use href="/icons.svg#close"/></svg></button>
+      </div>
+      <form id="settingsForm">
+        <label>Gemini API key <span id="geminiMaskedHint" class="muted"></span>
+          <input id="inputGeminiKey" type="password" autocomplete="off" placeholder="Leave blank to keep the existing key" />
+        </label>
+        <label>Gemini model
+          <input id="inputGeminiModel" type="text" placeholder="gemini-3.5-flash-lite" />
+        </label>
+        <button class="btn btn-primary">Save settings</button>
+      </form>
+    </dialog>
+    <dialog id="answersDialog" class="card" aria-labelledby="answersTitle">
+      <div class="card-head">
+        <h2 id="answersTitle">Saved answers</h2>
+        <button data-close class="btn btn-ghost" aria-label="Close answers"><svg class="icon"><use href="/icons.svg#close"/></svg></button>
+      </div>
+      <p class="card-desc">Fill in the answers you want to reuse. For blanks, Gemini checks your resume first, then makes a guess.</p>
+      <form id="answersForm">
+        <div id="answersList"></div>
+        <div class="dialog-actions">
+          <button id="btnAddAnswer" type="button" class="btn"><svg class="icon"><use href="/icons.svg#plus"/></svg>Add question</button>
+          <button id="btnSaveAnswers" class="btn btn-primary">Save answers</button>
+        </div>
+      </form>
+    </dialog>
     <script src="/app.js"></script>
   </body>
 </html>

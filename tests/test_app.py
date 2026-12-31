@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -33,7 +34,13 @@ from src.naukri_bot import (
     is_external_url,
     normalize_naukri_url,
 )
-from src.server import MAX_RESUME_BYTES, STATIC_DIR, WebAppContext, make_handler
+from src.server import (
+    FRONTEND_NOT_BUILT,
+    MAX_RESUME_BYTES,
+    STATIC_DIR,
+    WebAppContext,
+    make_handler,
+)
 from src.store import (
     JobStore,
     clear_resume_cache,
@@ -857,12 +864,25 @@ class ServerApiTests(unittest.TestCase):
         self.ctx.shutdown()
         self._tmp.cleanup()
 
-    def test_static_files_state_masking_and_path_traversal(self) -> None:
-        for route in ("/", "/styles.css", "/app.js"):
+    @unittest.skipUnless((STATIC_DIR / "index.html").is_file(), FRONTEND_NOT_BUILT)
+    def test_built_web_page_is_served_with_its_script_and_styles(self) -> None:
+        status, page, _ = self.client.request("GET", "/")
+        self.assertEqual(status, 200)
+        assets = re.findall(r'(?:src|href)="(/assets/[^"]+\.(?:js|css))"', page)
+        self.assertEqual({Path(route).suffix for route in assets}, {".js", ".css"})
+        for route in assets:
             status, body, _ = self.client.request("GET", route)
             self.assertEqual(status, 200)
             self.assertGreater(len(body), 50)
 
+    def test_missing_build_says_how_to_build_the_web_page(self) -> None:
+        client = _InProcessHttpClient(make_handler(self.ctx, static_dir=self.root / "no-build"))
+        status, _, payload = client.request("GET", "/")
+        self.assertEqual(status, 404)
+        assert payload is not None
+        self.assertEqual(payload["error"], FRONTEND_NOT_BUILT)
+
+    def test_state_masking_and_path_traversal(self) -> None:
         bad_status, _, _ = self.client.request("GET", "/../.env")
         self.assertEqual(bad_status, 404)
 

@@ -37,8 +37,13 @@ from src.store import (
 
 logger = logging.getLogger(__name__)
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-MAX_RESUME_BYTES = 10 * 1024 * 1024  # Keep in sync with MAX_RESUME_BYTES in static/app.js
+# The web page is a React app in `frontend/`. `npm run build` there writes this directory.
+STATIC_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+FRONTEND_NOT_BUILT = (
+    "The web page is not built yet. Run `npm install` and `npm run build` in `frontend/`, "
+    "then reload."
+)
+MAX_RESUME_BYTES = 10 * 1024 * 1024  # Keep in sync with frontend/src/components/ResumeCard.tsx
 MAX_BODY_BYTES = 14 * 1024 * 1024  # Resumes arrive as base64, which is a third larger than the file
 RESUME_TOO_LARGE = "Resume file must be 10 MB or smaller."
 
@@ -322,7 +327,10 @@ def make_handler(
                 self._send_file(static_file)
                 return
 
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            built = (static_dir / "index.html").is_file()
+            self._send_json(
+                HTTPStatus.NOT_FOUND, {"error": "Not found" if built else FRONTEND_NOT_BUILT}
+            )
 
         def do_PUT(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
@@ -567,6 +575,8 @@ def main(argv: list[str] | None = None) -> int:
     url = f"http://{args.host}:{args.port}"
     labels = ", ".join(spec.label for spec in all_platforms())
     print(f"Auto-Apply Bot ({labels}) running at {url}")
+    if not (STATIC_DIR / "index.html").is_file():
+        print(FRONTEND_NOT_BUILT)
     print("Press Ctrl+C to stop.")
 
     if args.open:

@@ -15,9 +15,9 @@
   const MAX_RESUME_BYTES = 10 * 1024 * 1024; // Keep in sync with MAX_RESUME_BYTES in server.py
 
   const PRESETS = {
-    instant: { label: "Instant (0s)", min: 0, max: 0 },
-    fast: { label: "Fast (2–5s)", min: 2, max: 5 },
-    safe: { label: "Safe (4–8s)", min: 4, max: 8 },
+    instant: { label: "Instant", min: 0, max: 0 },
+    fast: { label: "Fast", min: 2, max: 5 },
+    safe: { label: "Safe", min: 4, max: 8 },
     custom: { label: "Custom" },
   };
 
@@ -44,8 +44,10 @@
     searchQuery: "",
     resume: null,
     serverData: null,
+    connected: false,
     maxWaitObserved: 0,
-    logsOpen: false,
+    page: "dashboard",
+    starting: false,
     savingHeadless: false,
     answersLoaded: false,
     pendingStart: null, // { payload, queue: [platform ids still to sign in] }
@@ -53,6 +55,7 @@
 
   function showToast(msg, type = "info") {
     const banner = el("toastBanner");
+    (document.querySelector("dialog[open]") || document.body).appendChild(banner);
     banner.textContent = msg;
     banner.className = `toast ${type === "error" ? "error" : type === "success" ? "success" : ""}`;
     banner.classList.remove("hidden");
@@ -65,7 +68,16 @@
   function escapeHtml(text) {
     const div = document.createElement("div");
     div.textContent = text == null ? "" : String(text);
-    return div.innerHTML;
+    return div.innerHTML.replaceAll('"', "&quot;");
+  }
+
+  const icon = (id) => `<svg class="icon" aria-hidden="true"><use href="/icons.svg#${id}"/></svg>`;
+
+  function platformLogo({ id, label }) {
+    if (["naukri", "wellfound", "linkedin", "internshala"].includes(id)) {
+      return `<svg class="platform-logo" aria-hidden="true"><use href="/icons.svg#${id}"/></svg>`;
+    }
+    return `<span class="platform-logo" aria-hidden="true">${escapeHtml(label[0])}</span>`;
   }
 
   async function api(path, options = {}) {
@@ -112,21 +124,11 @@
   // --- Platform sections, built from the server's platform registry ---
   function buildPlatforms(platforms) {
     state.platforms = platforms;
-    el("platformSubtitle").textContent = platforms.map((p) => p.label).join(" · ");
-
     const list = el("platformList");
     list.innerHTML = "";
-    for (const platform of platforms) list.appendChild(buildPlatformSection(platform));
-
-    const pills = el("platformFilterPills");
-    pills.innerHTML = "";
-    for (const { id, label } of [{ id: "ALL", label: "All Sites" }, ...platforms]) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `pill${id === state.platformFilter ? " active" : ""}`;
-      btn.dataset.platform = id;
-      btn.textContent = label;
-      pills.appendChild(btn);
+    for (const platform of platforms) {
+      list.appendChild(buildPlatformSection(platform));
+      el("platformFilter").add(new Option(platform.label, platform.id));
     }
 
     const stored = readStoredJson(LS_SELECTED_KEY, null) || legacySelection();
@@ -141,28 +143,35 @@
   function buildPlatformSection(platform) {
     const { id } = platform;
     const label = escapeHtml(platform.label);
+    const pagesLabel = platform.pages_label.replace(/^Max (Pages|Batches)$/, (_, unit) => `Max ${unit.toLowerCase()}`);
     const root = document.createElement("section");
     root.className = "platform-panel";
-    root.style.setProperty("--accent", platform.accent);
     root.innerHTML = `
       <div class="platform-head">
         <label class="platform-pick">
           <input type="checkbox" data-ref="selected" />
+          ${platformLogo(platform)}
           <span class="platform-name">${label}</span>
         </label>
         <div class="platform-session">
-          <span class="dot" data-ref="dot"></span>
-          <span class="session-text" data-ref="sessionText">Checking…</span>
-          <button type="button" class="btn btn-secondary btn-sm" data-ref="login">Sign in</button>
-          <button type="button" class="btn btn-accent btn-sm hidden" data-ref="save">Save Session</button>
+          <span class="session-status">
+            <span class="dot" data-ref="dot"></span>
+            <span data-ref="sessionText">Checking…</span>
+          </span>
+          <button type="button" class="btn btn-sm" data-ref="login">${icon("login")}<span data-ref="loginLabel">Sign in</span></button>
+          <button type="button" class="btn btn-primary btn-sm hidden" data-ref="save">Save session</button>
           <button type="button" class="btn btn-ghost btn-sm hidden" data-ref="cancel">Cancel</button>
         </div>
       </div>
       <div class="platform-body hidden" data-ref="body">
         ${
           platform.needs_search_url
-            ? `<input type="text" inputmode="url" data-ref="url" aria-label="${label} job search URL"
-                placeholder="${escapeHtml(platform.url_placeholder || `Paste your ${platform.label} search link`)}" />
+            ? `<label>Job search URL
+                 <span class="search-field">${icon("link")}
+                   <input type="text" inputmode="url" data-ref="url" aria-label="${label} job search URL"
+                     placeholder="${escapeHtml(platform.url_placeholder || `Paste your ${platform.label} search link`)}" />
+                 </span>
+               </label>
                <div class="recent-urls hidden" data-ref="recentWrap">
                  <span class="muted">Recent:</span>
                  <div class="recent-chips" data-ref="recentList"></div>
@@ -175,30 +184,26 @@
             <span class="label-sm">Pacing</span>
             <div class="seg-group" data-ref="presets" role="group" aria-label="${label} pacing">
               ${Object.entries(PRESETS)
-                .map(([key, p]) => `<button type="button" class="seg-btn" data-preset="${key}">${p.label}</button>`)
+                .map(([key, p]) => `<button type="button" class="seg-btn" data-preset="${key}"
+                  title="${p.max == null ? "Set your own delay" : `${p.min}–${p.max}s between jobs`}">${p.label}</button>`)
                 .join("")}
             </div>
           </div>
-          <div class="custom-delays hidden" data-ref="customDelays">
-            <label class="mini-field"><span>Min (s)</span>
-              <input type="number" min="0" step="1" value="0" data-ref="min" /></label>
-            <label class="mini-field"><span>Max (s)</span>
-              <input type="number" min="0" step="1" value="0" data-ref="max" /></label>
-          </div>
-          <label class="mini-field" title="Maximum ${label} applications in 24h (0 = unlimited)"><span>Daily Cap</span>
+          <label title="Maximum ${label} applications in 24h (0 = unlimited)">Daily cap
             <input type="number" min="0" step="1" value="0" data-ref="dailyCap" /></label>
-          <label class="mini-field" title="0 = unlimited"><span>${escapeHtml(platform.pages_label)}</span>
+          <label title="0 = unlimited">${escapeHtml(pagesLabel)}
             <input type="number" min="0" step="1" value="0" data-ref="maxPages" /></label>
-          <label class="toggle-field" title="Hidden browsers are blocked more often. Keep this on Visible if you can.">
-            <span class="label-sm">Browser</span>
-            <span class="toggle-control">
-              <input type="checkbox" data-ref="headless" aria-label="Run ${label} browser hidden" />
-              <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-              <span class="toggle-text" data-ref="headlessText">Visible</span>
-            </span>
+          <label title="Hidden browsers are blocked more often. Keep this on Visible if you can.">Browser
+            <select data-ref="headless" aria-label="${label} browser">
+              <option value="visible">Visible</option><option value="hidden">Hidden</option>
+            </select>
           </label>
+          <div class="custom-delays hidden" data-ref="customDelays">
+            <label>Min (s)<input type="number" min="0" step="1" value="0" data-ref="min" /></label>
+            <label>Max (s)<input type="number" min="0" step="1" value="0" data-ref="max" /></label>
+          </div>
         </div>
-        <p class="safety-note" data-ref="pacingText"></p>
+        <p class="safety-note">${icon("info")}<span data-ref="pacingText"></span></p>
       </div>`;
 
     const view = {};
@@ -256,6 +261,7 @@
     state.presets[id] = preset;
     view.presets.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.preset === preset);
+      btn.setAttribute("aria-pressed", String(btn.dataset.preset === preset));
     });
     view.customDelays.classList.toggle("hidden", preset !== "custom");
     if (values.max != null) {
@@ -269,10 +275,8 @@
     const view = state.views[id];
     const min = nonNegative(view.min);
     const max = Math.max(min, nonNegative(view.max));
-    view.pacingText.textContent =
-      max > 0
-        ? `Waits ${min}–${max}s between jobs, after each page has fully loaded.`
-        : "No extra wait between jobs. Each page, button and form still loads fully first.";
+    const delay = max ? `${min}–${max}s between jobs.` : "No extra wait between jobs.";
+    view.pacingText.textContent = `${delay} Set limits to 0 for unlimited.`;
   }
 
   function savePacing(id) {
@@ -308,19 +312,20 @@
       max_delay_seconds: Math.max(min, nonNegative(view.max)),
       max_applications_per_day: nonNegative(view.dailyCap),
       max_pages: nonNegative(view.maxPages),
-      headless: view.headless.checked,
+      headless: view.headless.value === "hidden",
     };
   }
 
   // --- Sign-in before start ---
   function renderPendingBanner() {
     const pending = state.pendingStart;
-    el("pendingLoginBanner").classList.toggle("hidden", !pending);
-    if (!pending) return;
+    el("btnStartRun").disabled = !state.connected || state.starting || Boolean(pending);
+    el("pendingLoginBanner").classList.toggle("hidden", !pending?.queue.length);
+    if (!pending?.queue.length) return;
     const { label } = platformById(pending.queue[0]);
     const button = pending.queue.length > 1 ? "Save Session & Next" : "Save Session & Start";
     el("pendingLoginText").textContent =
-      `Sign in to ${label} in the browser window that opened, then click "${button}" above.`;
+      `Sign in to ${label} in the browser window that opened, then click "${button}".`;
   }
 
   async function startLoginForPlatform(id) {
@@ -389,7 +394,7 @@
         savePacing(id);
       });
     }
-    view.headless.addEventListener("change", () => persistHeadless(id, view.headless.checked));
+    view.headless.addEventListener("change", () => persistHeadless(id, view.headless.value === "hidden"));
     view.login.addEventListener("click", run(() => startLoginForPlatform(id)));
     view.save.addEventListener(
       "click",
@@ -418,6 +423,11 @@
     const view = state.views[platform.id];
     const { session } = platform;
     const signingIn = ["launching", "awaiting_login", "saving"].includes(session.login_status);
+    // Closing the sign-in window without saving should allow another attempt.
+    if (state.pendingStart?.queue[0] === platform.id && !signingIn && !view.save.classList.contains("hidden") && !session.auth_exists) {
+      clearPendingStart();
+      showToast(session.login_message || "Sign-in ended without saving.", "info");
+    }
     view.login.classList.toggle("hidden", signingIn);
     view.save.classList.toggle("hidden", !signingIn);
     view.cancel.classList.toggle("hidden", !signingIn);
@@ -425,7 +435,10 @@
     if (signingIn) {
       const pending = state.pendingStart;
       view.dot.className = "dot amber";
-      view.sessionText.textContent = "Waiting for sign-in";
+      view.save.disabled = session.login_status !== "awaiting_login";
+      view.cancel.disabled = session.login_status === "saving";
+      view.sessionText.textContent = session.login_status === "launching" ? "Opening browser…"
+        : session.login_status === "saving" ? "Saving…" : "Waiting for sign-in";
       view.sessionText.title = session.login_message || "";
       view.save.textContent =
         pending && pending.queue[0] === platform.id
@@ -434,18 +447,17 @@
             : "Save Session & Start"
           : "Save Session";
     } else {
-      view.dot.className = session.auth_exists ? "dot green" : "dot red";
+      view.dot.className = session.auth_exists ? "dot green" : "dot";
       view.sessionText.textContent = session.auth_exists ? "Session saved" : "Signed out";
       view.sessionText.title = session.updated_at ? `Saved ${session.updated_at}` : "";
-      view.login.textContent = session.auth_exists ? "Sign in again" : "Sign in";
+      view.loginLabel.textContent = session.auth_exists ? "Sign in again" : "Sign in";
     }
     if (!state.savingHeadless) renderHeadless(platform.id, platform.headless);
   }
 
   function renderHeadless(id, enabled) {
     const view = state.views[id];
-    view.headless.checked = enabled;
-    view.headlessText.textContent = enabled ? "Hidden" : "Visible";
+    view.headless.value = enabled ? "hidden" : "visible";
   }
 
   async function persistHeadless(id, enabled) {
@@ -462,10 +474,7 @@
 
   function platformBadge(id) {
     const platform = platformById(id);
-    const accent = platform ? platform.accent : "#a1a1aa";
-    return `<span class="badge badge-platform" style="--accent: ${escapeHtml(accent)}">${escapeHtml(
-      platform ? platform.label : id
-    )}</span>`;
+    return `<span class="badge badge-platform">${platform ? platformLogo(platform) : ""}${escapeHtml(platform?.label || id)}</span>`;
   }
 
   const OUTCOME_BADGES = {
@@ -497,7 +506,7 @@
     row.innerHTML = `
       <input type="text" class="answer-q" placeholder="Question or topic" aria-label="Question" />
       <input type="text" class="answer-a" placeholder="Your answer" aria-label="Answer" />
-      <button type="button" class="btn btn-ghost btn-sm" aria-label="Remove question">Remove</button>`;
+      <button type="button" class="btn btn-ghost btn-sm" aria-label="Remove question">${icon("close")}</button>`;
     row.querySelector(".answer-q").value = question;
     row.querySelector(".answer-a").value = answer;
     row.querySelector("button").addEventListener("click", () => row.remove());
@@ -506,12 +515,28 @@
   }
 
   function renderSavedAnswers(saved) {
+    renderAnswerPreview(saved);
+    el("btnQuickAdd").disabled = false;
+    el("btnManageAnswers").disabled = false;
     el("answersList").innerHTML = "";
     const known = new Set(saved.map((item) => item.question.toLowerCase()));
     for (const item of saved) addAnswerRow(item.question, item.answer);
     for (const question of SUGGESTED_QUESTIONS) {
       if (!known.has(question.toLowerCase())) addAnswerRow(question);
     }
+  }
+
+  function renderAnswerPreview(saved) {
+    const preview = saved.slice(0, 3);
+    for (const question of SUGGESTED_QUESTIONS) {
+      if (preview.length === 3) break;
+      if (!preview.some((item) => item.question.toLowerCase() === question.toLowerCase())) {
+        preview.push({ question, answer: "" });
+      }
+    }
+    el("answersPreview").innerHTML = preview.map(({ question, answer }) =>
+      `<div><dt>${escapeHtml(question)}</dt><dd class="${answer ? "" : "muted"}">${escapeHtml(answer || "Not set")}</dd></div>`
+    ).join("");
   }
 
   async function saveAnswers() {
@@ -521,6 +546,7 @@
     }));
     const res = await api("/api/answers", { method: "PUT", body: JSON.stringify({ answers }) });
     renderSavedAnswers(res.saved_answers);
+    el("answersDialog").close();
     showToast(res.message, "success");
   }
 
@@ -631,7 +657,7 @@
       typeof p.total_experience_years === "number" ? `${p.total_experience_years} yrs exp` : "";
     const parts = [p.current_role, expLabel, p.location].filter(Boolean);
     el("resName").textContent = p.full_name || "Parsed Resume";
-    el("resRole").textContent = parts.length ? ` · ${parts.join(" · ")}` : "";
+    el("resRole").textContent = parts.join(" · ");
     el("resMeta").textContent = resumeObj.filename || "Parsed by Gemini";
     el("resSummary").textContent = p.summary || (p.raw_text || "").slice(0, 220);
 
@@ -646,10 +672,10 @@
   }
 
   function renderEnvStatus(env) {
-    el("geminiDot").className = env.gemini_configured ? "dot green" : "dot red";
-    el("geminiBtnText").textContent = env.gemini_configured ? "Gemini Ready" : "Set Gemini Key";
+    el("geminiDot").className = env.gemini_configured ? "dot green" : "dot amber";
+    el("geminiBtnText").textContent = env.gemini_configured ? "Gemini ready" : "Set Gemini key";
     el("geminiMaskedHint").textContent = env.gemini_masked ? `(${env.gemini_masked})` : "(missing)";
-    if (!el("inputGeminiModel").matches(":focus")) {
+    if (!el("settingsDrawer").open) {
       el("inputGeminiModel").value = env.gemini_model || "gemini-3.5-flash-lite";
     }
   }
@@ -716,15 +742,15 @@
   function statusBadge(status) {
     switch (status) {
       case "APPLIED":
-        return '<span class="badge badge-green">APPLIED</span>';
+        return '<span class="badge badge-green">Applied</span>';
       case "SKIPPED_EXTERNAL":
-        return '<span class="badge badge-amber">EXTERNAL IGNORED</span>';
+        return '<span class="badge badge-amber">External skipped</span>';
       case "ALREADY_APPLIED":
-        return '<span class="badge badge-muted">ALREADY APPLIED</span>';
+        return '<span class="badge badge-muted">Already applied</span>';
       case "SKIPPED_UNAVAILABLE":
-        return '<span class="badge badge-muted">UNAVAILABLE</span>';
+        return '<span class="badge badge-muted">Unavailable</span>';
       case "FAILED":
-        return '<span class="badge badge-red">FAILED</span>';
+        return '<span class="badge badge-red">Failed</span>';
       default:
         return `<span class="badge badge-muted">${escapeHtml(status)}</span>`;
     }
@@ -738,15 +764,16 @@
 
   function renderJobs(data) {
     const counts = data.counts || {};
-    el("platformStats").innerHTML =
-      `<span class="stat-label">Applied in the last 24h</span>` +
-      state.platforms.map((p) => `<span>${platformBadge(p.id)} <strong>${p.applied_24h}</strong></span>`).join("");
     el("statApplied").textContent = counts.APPLIED ?? 0;
     el("statExternal").textContent = counts.SKIPPED_EXTERNAL ?? 0;
     el("statAlready").textContent = counts.ALREADY_APPLIED ?? 0;
     el("statFailed").textContent = counts.FAILED ?? 0;
 
-    renderJobRows(data.jobs || []);
+    if (state.page === "history") {
+      el("platformStats").innerHTML = state.platforms
+        .map((p) => `<span>${platformBadge(p.id)} <strong>${p.applied_24h}</strong></span>`).join("");
+      renderJobRows(data.jobs || []);
+    }
   }
 
   function buildJobRow(job) {
@@ -754,7 +781,7 @@
     const qaItems = Array.isArray(job.qa) ? job.qa : [];
     const qaHtml = qaItems.length
       ? `<details class="qa-details">
-          <summary>Gemini answered ${qaItems.length} application question(s)</summary>
+          <summary>${qaItems.length} application ${qaItems.length === 1 ? "answer" : "answers"}</summary>
           <div class="qa-list">
             ${qaItems
               .map(
@@ -798,8 +825,10 @@
     const listEl = el("jobsList");
     if (!jobs.length) {
       jobRows.clear();
-      listEl.innerHTML =
-        '<div class="empty-state">No matching jobs recorded yet. Select platforms above and click Start Applying.</div>';
+      const filtered = state.statusFilter !== "ALL" || state.platformFilter !== "ALL" || state.searchQuery;
+      listEl.innerHTML = `<div class="empty-state">${filtered
+        ? "No matching jobs. Try another search or filter."
+        : 'No jobs recorded yet. Start a run from the <a href="#dashboard">dashboard</a>.'}</div>`;
       return;
     }
     listEl.querySelector(".empty-state")?.remove();
@@ -833,14 +862,21 @@
     }
   }
 
+  // A slow response from a previous view or filter must not replace more recent data.
+  let refreshId = 0;
+  let refreshTimer;
   async function refreshState() {
+    const requestId = ++refreshId;
+    window.clearTimeout(refreshTimer);
     try {
-      const qs = new URLSearchParams({
-        status: state.statusFilter,
-        platform: state.platformFilter,
-        q: state.searchQuery,
-      });
+      const qs = new URLSearchParams(state.page === "history"
+        ? { status: state.statusFilter, platform: state.platformFilter, q: state.searchQuery }
+        : { limit: "1" });
       const data = await api(`/api/state?${qs.toString()}`);
+      if (requestId !== refreshId) return;
+      state.connected = true;
+      el("connectionError").classList.add("hidden");
+      const previous = state.serverData;
       state.serverData = data;
       if (!state.platforms.length) buildPlatforms(data.platforms);
       state.platforms = data.platforms;
@@ -848,6 +884,8 @@
       if (!state.answersLoaded) {
         state.answersLoaded = true;
         renderSavedAnswers(data.saved_answers);
+      } else if (JSON.stringify(previous.saved_answers) !== JSON.stringify(data.saved_answers)) {
+        renderAnswerPreview(data.saved_answers);
       }
       renderGuesses(data.guesses);
       renderPendingBanner();
@@ -855,12 +893,12 @@
       renderRunState(data.run);
       renderJobs(data);
 
-      if (data.resume && data.resume.parsed) {
-        state.resume = data.resume;
-        renderResume(data.resume);
-        try {
-          window.localStorage.setItem(LS_RESUME_KEY, JSON.stringify(data.resume));
-        } catch (_) {}
+      if (data.resume?.parsed) {
+        if (JSON.stringify(state.resume) !== JSON.stringify(data.resume)) {
+          state.resume = data.resume;
+          renderResume(data.resume);
+          writeStored(LS_RESUME_KEY, data.resume);
+        }
       } else if (state.resume && state.resume.parsed) {
         fetch("/api/resume/save", {
           method: "POST",
@@ -869,11 +907,18 @@
         }).catch(() => {});
       }
 
-      if (state.logsOpen) {
-        el("logsOutput").textContent = (data.logs || []).join("\n") || "No logs yet.";
+      if (state.page === "logs") {
+        const logs = (data.logs || []).join("\n") || "No logs yet.";
+        if (el("logsOutput").textContent !== logs) el("logsOutput").textContent = logs;
       }
     } catch (err) {
+      if (requestId !== refreshId) return;
+      state.connected = false;
+      el("connectionError").classList.remove("hidden");
+      el("btnStartRun").disabled = true;
       console.error("Could not refresh state", err);
+    } finally {
+      if (requestId === refreshId) refreshTimer = window.setTimeout(refreshState, 1500);
     }
   }
 
@@ -893,21 +938,23 @@
 
   async function parseResumePayload(payload) {
     el("resumeParsingRow").classList.remove("hidden");
+    el("btnParseText").disabled = el("resumeUploadZone").disabled = true;
     try {
       const res = await api("/api/resume/parse", {
         method: "POST",
         body: JSON.stringify(payload),
       });
       state.resume = res.resume;
-      try {
-        window.localStorage.setItem(LS_RESUME_KEY, JSON.stringify(res.resume));
-      } catch (_) {}
+      writeStored(LS_RESUME_KEY, res.resume);
       renderResume(res.resume);
       el("resumePasteBox").classList.add("hidden");
+      el("btnTogglePaste").setAttribute("aria-expanded", "false");
+      el("inputResumeText").value = "";
       showToast("Resume parsed with Gemini.", "success");
     } catch (err) {
       showToast(err.message, "error");
     } finally {
+      el("btnParseText").disabled = el("resumeUploadZone").disabled = false;
       el("resumeParsingRow").classList.add("hidden");
     }
   }
@@ -918,18 +965,42 @@
       showToast("Resume file must be 10 MB or smaller.", "error");
       return;
     }
-    const content_base64 = await fileToBase64(file);
-    await parseResumePayload({
-      filename: file.name,
-      mime_type: file.type,
-      content_base64,
-    });
+    try {
+      const content_base64 = await fileToBase64(file);
+      await parseResumePayload({ filename: file.name, mime_type: file.type, content_base64 });
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function navigate() {
+    const page = location.hash.slice(1);
+    state.page = ["history", "logs"].includes(page) ? page : "dashboard";
+    for (const link of document.querySelectorAll("nav a")) {
+      const active = link.hash === `#${state.page}`;
+      el(`${link.hash.slice(1)}Page`).classList.toggle("hidden", !active);
+      if (active) {
+        link.setAttribute("aria-current", "page");
+        document.title = `${link.textContent} · AutoApply`;
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    }
+    el("overview").classList.toggle("hidden", state.page === "logs");
+    el("overviewTitle").textContent = state.page === "history" ? "Job history" : "Application overview";
+    window.scrollTo(0, 0);
+    refreshState();
   }
 
   // --- Event Wiring ---
   function bindEvents() {
+    window.addEventListener("hashchange", navigate);
+    document.querySelectorAll("[data-close]").forEach((btn) => {
+      btn.addEventListener("click", () => btn.closest("dialog").close());
+    });
     el("launchForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (el("btnStartRun").disabled || state.serverData?.run.running) return;
       const platforms = selectedIds();
       if (!platforms.length) {
         showToast("Select at least one platform.", "error");
@@ -947,18 +1018,33 @@
         }
         if (view.url) pushRecentUrl(id, config[id].search_url);
       }
-      await startRun({ platforms, config, resume: state.resume ? state.resume.parsed : null });
+      state.starting = true;
+      el("btnStartRun").disabled = true;
+      try {
+        await startRun({ platforms, config, resume: state.resume ? state.resume.parsed : null });
+      } finally {
+        state.starting = false;
+        renderPendingBanner();
+      }
     });
 
+    el("btnManageAnswers").addEventListener("click", () => el("answersDialog").showModal());
+    el("btnQuickAdd").addEventListener("click", () => {
+      el("answersDialog").showModal();
+      el("btnAddAnswer").click();
+    });
     el("btnAddAnswer").addEventListener("click", () => {
       addAnswerRow().querySelector(".answer-q").focus();
     });
     el("answersForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      el("btnSaveAnswers").disabled = true;
       try {
         await saveAnswers();
       } catch (err) {
         showToast(err.message, "error");
+      } finally {
+        el("btnSaveAnswers").disabled = false;
       }
     });
 
@@ -972,12 +1058,10 @@
       }
     });
 
-    // Settings drawer
-    el("btnToggleSettings").addEventListener("click", () => {
-      el("settingsDrawer").classList.toggle("hidden");
-    });
-    el("btnCloseSettings").addEventListener("click", () => {
-      el("settingsDrawer").classList.add("hidden");
+    el("btnToggleSettings").addEventListener("click", () => el("settingsDrawer").showModal());
+    el("settingsDrawer").addEventListener("close", () => {
+      el("inputGeminiKey").value = "";
+      if (state.serverData) renderEnvStatus(state.serverData.env);
     });
 
     el("settingsForm").addEventListener("submit", async (e) => {
@@ -990,9 +1074,8 @@
             gemini_model: el("inputGeminiModel").value,
           }),
         });
-        el("inputGeminiKey").value = "";
+        el("settingsDrawer").close();
         showToast(res.message, "success");
-        el("settingsDrawer").classList.add("hidden");
         await refreshState();
       } catch (err) {
         showToast(err.message, "error");
@@ -1003,17 +1086,7 @@
     const dropzone = el("resumeUploadZone");
     const fileInput = el("inputResumeFile");
 
-    el("btnBrowseResume").addEventListener("click", (e) => {
-      e.stopPropagation();
-      fileInput.click();
-    });
     dropzone.addEventListener("click", () => fileInput.click());
-    dropzone.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        fileInput.click();
-      }
-    });
     dropzone.addEventListener("dragover", (e) => {
       e.preventDefault();
       dropzone.classList.add("dragover");
@@ -1032,7 +1105,9 @@
     });
 
     el("btnTogglePaste").addEventListener("click", () => {
-      el("resumePasteBox").classList.toggle("hidden");
+      const closed = el("resumePasteBox").classList.toggle("hidden");
+      el("btnTogglePaste").setAttribute("aria-expanded", String(!closed));
+      if (!closed) el("inputResumeText").focus();
     });
 
     el("btnParseText").addEventListener("click", async () => {
@@ -1045,33 +1120,30 @@
     });
 
     el("btnClearResume").addEventListener("click", async () => {
+      if (!window.confirm("Clear your resume from AutoApply?")) return;
+      try {
+        await api("/api/resume", { method: "DELETE" });
+      } catch (err) {
+        showToast(err.message, "error");
+        return;
+      }
       state.resume = null;
       try {
         window.localStorage.removeItem(LS_RESUME_KEY);
       } catch (_) {}
       renderResume(null);
-      await api("/api/resume", { method: "DELETE" }).catch(() => {});
       showToast("Resume cleared.", "info");
+      await refreshState();
     });
 
     // History platform & status filters
-    el("platformFilterPills").addEventListener("click", (e) => {
-      const btn = e.target.closest(".pill");
-      if (!btn) return;
-      state.platformFilter = btn.dataset.platform || "ALL";
-      document.querySelectorAll("#platformFilterPills .pill").forEach((p) => {
-        p.classList.toggle("active", p === btn);
-      });
+    el("platformFilter").addEventListener("change", (e) => {
+      state.platformFilter = e.target.value;
       refreshState();
     });
 
-    el("filterPills").addEventListener("click", (e) => {
-      const btn = e.target.closest(".pill");
-      if (!btn) return;
-      state.statusFilter = btn.dataset.status || "ALL";
-      document.querySelectorAll("#filterPills .pill").forEach((p) => {
-        p.classList.toggle("active", p === btn);
-      });
+    el("statusFilter").addEventListener("change", (e) => {
+      state.statusFilter = e.target.value;
       refreshState();
     });
 
@@ -1083,6 +1155,8 @@
     });
 
     el("btnClearHistory").addEventListener("click", async () => {
+      const scope = platformById(state.platformFilter)?.label || "all platforms";
+      if (!window.confirm(`Clear all job history for ${scope}, including jobs hidden by search and status filters?`)) return;
       const qs = state.platformFilter !== "ALL" ? `?platform=${encodeURIComponent(state.platformFilter)}` : "";
       try {
         const res = await api(`/api/jobs${qs}`, { method: "DELETE" });
@@ -1093,14 +1167,6 @@
       }
     });
 
-    el("btnToggleLogs").addEventListener("click", () => {
-      state.logsOpen = !state.logsOpen;
-      el("logsOutput").classList.toggle("hidden", !state.logsOpen);
-      el("logsChevron").textContent = state.logsOpen ? "Hide" : "Show";
-      if (state.logsOpen && state.serverData) {
-        el("logsOutput").textContent = (state.serverData.logs || []).join("\n") || "No logs yet.";
-      }
-    });
   }
 
   const savedResume = readStoredJson(LS_RESUME_KEY, null);
@@ -1109,6 +1175,5 @@
     renderResume(savedResume);
   }
   bindEvents();
-  refreshState();
-  window.setInterval(refreshState, 1500);
+  navigate();
 })();
