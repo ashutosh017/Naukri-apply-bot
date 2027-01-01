@@ -33,7 +33,8 @@ class RunnerTests(unittest.TestCase):
         state = self.root / "state"
         state.mkdir()
         (self.root / ".env").write_text(
-            "GEMINI_API_KEY=test-key\nNAUKRI_HEADLESS=false\nWELLFOUND_HEADLESS=false\n",
+            "GEMINI_API_KEY=test-key\nAI_PROVIDER_QA=gemini\nAI_PROVIDER_NOTE=gemini\n"
+            "NAUKRI_HEADLESS=false\nWELLFOUND_HEADLESS=false\n",
             encoding="utf-8",
         )
         (state / "resume.json").write_text(

@@ -97,10 +97,23 @@ export interface Resume {
   parsed?: ParsedResume | null;
 }
 
+export type AiProvider = "gemini" | "local";
+
+export interface AiProviders {
+  resume: AiProvider;
+  qa: AiProvider;
+  note: AiProvider;
+}
+
 export interface EnvStatus {
   gemini_configured: boolean;
   gemini_masked: string;
   gemini_model: string;
+  local_llm_url: string;
+  local_llm_model: string;
+  local_llm_online: boolean;
+  local_llm_error: string;
+  ai_providers: AiProviders;
 }
 
 export interface AppState {

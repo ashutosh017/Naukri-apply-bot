@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from src import gemini_ai
+from src import ai_router, gemini_ai, local_llm
 from src.bot_common import PlatformLoginManager
 from src.platforms import all_platforms
 from src.runner import ApplyRunner
 from src.store import (
+    AI_PROVIDER_ENV_KEYS,
     JobStore,
     build_paths,
     clear_resume_cache,
@@ -28,6 +29,7 @@ from src.store import (
     load_resume_cache,
     load_saved_answers,
     mask_secret,
+    normalize_ai_provider,
     normalize_platform,
     read_env_settings,
     save_env_settings,
@@ -87,10 +89,16 @@ def read_log_tail(log_path: Path, max_lines: int = 120) -> list[str]:
 
 
 def _build_env_payload(env: Any) -> dict[str, Any]:
+    local_online, local_error = local_llm.check_local_health(env.local_llm_url, use_cache=True)
     return {
         "gemini_configured": bool(env.gemini_api_key),
         "gemini_masked": mask_secret(env.gemini_api_key),
         "gemini_model": env.gemini_model or gemini_ai.DEFAULT_MODEL,
+        "local_llm_url": env.local_llm_url,
+        "local_llm_model": env.local_llm_model,
+        "local_llm_online": local_online,
+        "local_llm_error": local_error,
+        "ai_providers": env.ai_providers,
     }
 
 
@@ -345,13 +353,42 @@ def make_handler(
                     "GEMINI_API_KEY": body.get("gemini_api_key"),
                     "GEMINI_MODEL": body.get("gemini_model"),
                 }
+                if "local_llm_url" in body and body.get("local_llm_url") is not None:
+                    updates["LOCAL_LLM_URL"] = body.get("local_llm_url")
+                if "local_llm_model" in body and body.get("local_llm_model") is not None:
+                    updates["LOCAL_LLM_MODEL"] = body.get("local_llm_model")
+
+                ai_providers = body.get("ai_providers")
+                if ai_providers is not None:
+                    if not isinstance(ai_providers, dict):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "ai_providers must be an object."},
+                        )
+                        return
+                    try:
+                        for task, env_key in AI_PROVIDER_ENV_KEYS.items():
+                            if task in ai_providers and ai_providers[task] is not None:
+                                updates[env_key] = normalize_ai_provider(ai_providers[task])
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+
                 headless = body.get("headless")
                 if isinstance(headless, dict):
                     for spec in all_platforms():
                         if headless.get(spec.id) is not None:
                             updates[spec.headless_env_key] = headless[spec.id]
 
-                saved = save_env_settings(updates, project_root=ctx.project_root)
+                try:
+                    saved = save_env_settings(updates, project_root=ctx.project_root)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+                if "LOCAL_LLM_URL" in updates:
+                    local_llm.invalidate_health_cache()
+
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -389,11 +426,17 @@ def make_handler(
 
             if path == "/api/resume/parse":
                 env = read_env_settings(ctx.project_root)
-                if not env.gemini_api_key:
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {"error": "Set your Gemini API key in Settings before parsing a resume."},
+                provider = env.provider_for("resume")
+                ready, ready_err = ai_router.check_providers_ready(
+                    env, ("resume",), use_cache=False
+                )
+                if not ready:
+                    err_status = (
+                        HTTPStatus.BAD_REQUEST
+                        if provider == "gemini"
+                        else HTTPStatus.BAD_GATEWAY
                     )
+                    self._send_json(err_status, {"error": ready_err})
                     return
 
                 text = str(body.get("text") or "").strip()
@@ -411,14 +454,18 @@ def make_handler(
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": RESUME_TOO_LARGE})
                         return
 
+                provider_label = "local LLM" if provider == "local" else "Gemini"
                 try:
-                    parsed = gemini_ai.parse_resume_input(
+                    parsed = ai_router.parse_resume_input(
+                        provider=provider,
                         text=text or None,
                         file_bytes=file_bytes,
                         filename=filename or None,
                         mime_type=mime_type or None,
                         api_key=env.gemini_api_key,
-                        model=env.gemini_model or None,
+                        gemini_model=env.gemini_model or None,
+                        local_url=env.local_llm_url,
+                        local_model=env.local_llm_model,
                     )
                     cached = save_resume_cache(
                         parsed.model_dump(),
@@ -429,7 +476,7 @@ def make_handler(
                         HTTPStatus.OK,
                         {
                             "ok": True,
-                            "message": "Resume parsed with Gemini.",
+                            "message": f"Resume parsed with {provider_label}.",
                             "resume": cached,
                         },
                     )
@@ -437,7 +484,10 @@ def make_handler(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("Resume parse error")
-                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"Gemini parse failed: {exc}"})
+                    self._send_json(
+                        HTTPStatus.BAD_GATEWAY,
+                        {"error": f"{provider_label} parse failed: {exc}"},
+                    )
                 return
 
             if path == "/api/resume/save":

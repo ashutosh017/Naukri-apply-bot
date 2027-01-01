@@ -31,6 +31,38 @@ SKIP_ON_RERUN_STATUSES: frozenset[str] = frozenset(
 _TRUTHY = {"1", "true", "yes", "on"}
 _FALSY = {"0", "false", "no", "off"}
 
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_LOCAL_LLM_MODEL = "/Users/ashutosh/Llama-3.1-8B-4bit"
+VALID_AI_PROVIDERS: frozenset[str] = frozenset({"gemini", "local"})
+DEFAULT_AI_PROVIDERS: dict[str, str] = {
+    "resume": "gemini",
+    "qa": "local",
+    "note": "local",
+}
+AI_PROVIDER_ENV_KEYS: dict[str, str] = {
+    "resume": "AI_PROVIDER_RESUME",
+    "qa": "AI_PROVIDER_QA",
+    "note": "AI_PROVIDER_NOTE",
+}
+
+
+def normalize_ai_provider(value: Any, *, default: str | None = None) -> str:
+    cleaned = str(value or "").strip().lower()
+    if not cleaned:
+        if default is not None:
+            return default
+        raise ValueError(f"AI provider must be one of: {', '.join(sorted(VALID_AI_PROVIDERS))}.")
+    if cleaned not in VALID_AI_PROVIDERS:
+        raise ValueError(
+            f"Invalid AI provider {value!r}. Must be one of: {', '.join(sorted(VALID_AI_PROVIDERS))}."
+        )
+    return cleaned
+
+
+def normalize_local_llm_url(value: Any) -> str:
+    cleaned = str(value or "").strip().rstrip("/")
+    return cleaned or DEFAULT_LOCAL_LLM_URL
+
 
 def normalize_platform(platform: str | None, *, allow_all: bool = False) -> str | None:
     if platform is None:
@@ -111,7 +143,29 @@ def _parse_bool(raw: Any, default: bool = False) -> bool:
 class EnvSettings:
     gemini_api_key: str = ""
     gemini_model: str = ""
+    local_llm_url: str = DEFAULT_LOCAL_LLM_URL
+    local_llm_model: str = DEFAULT_LOCAL_LLM_MODEL
+    ai_provider_resume: str = DEFAULT_AI_PROVIDERS["resume"]
+    ai_provider_qa: str = DEFAULT_AI_PROVIDERS["qa"]
+    ai_provider_note: str = DEFAULT_AI_PROVIDERS["note"]
     headless_by_platform: dict[str, bool] = field(default_factory=dict)
+
+    @property
+    def ai_providers(self) -> dict[str, str]:
+        return {
+            "resume": self.ai_provider_resume,
+            "qa": self.ai_provider_qa,
+            "note": self.ai_provider_note,
+        }
+
+    def provider_for(self, task: str) -> str:
+        if task == "resume":
+            return self.ai_provider_resume
+        if task == "qa":
+            return self.ai_provider_qa
+        if task == "note":
+            return self.ai_provider_note
+        raise ValueError(f"Unknown AI task: {task!r}")
 
     def headless_for(self, platform: str) -> bool:
         return self.headless_by_platform.get(platform, False)
@@ -143,6 +197,14 @@ def read_env_settings(project_root: Path | None = None) -> EnvSettings:
             val = os.getenv(key, "")
         return str(val).strip()
 
+    def _provider(task: str) -> str:
+        default = DEFAULT_AI_PROVIDERS[task]
+        raw = _get(AI_PROVIDER_ENV_KEYS[task])
+        if not raw:
+            return default
+        norm = raw.lower()
+        return norm if norm in VALID_AI_PROVIDERS else default
+
     headless_by_platform: dict[str, bool] = {}
     for spec in all_platforms():
         fallback = (
@@ -155,6 +217,11 @@ def read_env_settings(project_root: Path | None = None) -> EnvSettings:
     return EnvSettings(
         gemini_api_key=_get("GEMINI_API_KEY"),
         gemini_model=_get("GEMINI_MODEL"),
+        local_llm_url=normalize_local_llm_url(_get("LOCAL_LLM_URL")),
+        local_llm_model=_get("LOCAL_LLM_MODEL") or DEFAULT_LOCAL_LLM_MODEL,
+        ai_provider_resume=_provider("resume"),
+        ai_provider_qa=_provider("qa"),
+        ai_provider_note=_provider("note"),
         headless_by_platform=headless_by_platform,
     )
 
@@ -174,6 +241,12 @@ def save_env_settings(
             continue
         normalized_updates[key] = raw_value
 
+    provider_keys = set(AI_PROVIDER_ENV_KEYS.values())
+    # Validate all provider updates before writing anything to .env.
+    for key in provider_keys:
+        if key in normalized_updates:
+            normalized_updates[key] = normalize_ai_provider(normalized_updates[key])
+
     # Keep HEADLESS and NAUKRI_HEADLESS synchronized for backwards compatibility.
     if "NAUKRI_HEADLESS" in normalized_updates:
         nk_bool = _parse_bool(normalized_updates["NAUKRI_HEADLESS"], default=False)
@@ -185,12 +258,21 @@ def save_env_settings(
         normalized_updates["NAUKRI_HEADLESS"] = nk_bool
 
     headless_keys = {"HEADLESS", *(spec.headless_env_key for spec in all_platforms())}
-    allowed = {"GEMINI_API_KEY", "GEMINI_MODEL", *headless_keys}
+    allowed = {
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "LOCAL_LLM_URL",
+        "LOCAL_LLM_MODEL",
+        *provider_keys,
+        *headless_keys,
+    }
     for key, raw_value in normalized_updates.items():
         if key not in allowed:
             continue
         if key in headless_keys:
             val_str = "true" if _parse_bool(raw_value, default=False) else "false"
+        elif key == "LOCAL_LLM_URL":
+            val_str = normalize_local_llm_url(raw_value)
         else:
             val_str = str(raw_value).strip()
             if key == "GEMINI_API_KEY" and not val_str:

@@ -869,7 +869,7 @@ class ServerApiTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         (self.root / "state").mkdir(parents=True, exist_ok=True)
         (self.root / ".env").write_text(
-            "GEMINI_API_KEY=AIzaSyTestSecretKey9876\nHEADLESS=false\n",
+            "GEMINI_API_KEY=AIzaSyTestSecretKey9876\nAI_PROVIDER_QA=gemini\nAI_PROVIDER_NOTE=gemini\nHEADLESS=false\n",
             encoding="utf-8",
         )
         self.ctx = WebAppContext(project_root=self.root)

@@ -13,8 +13,23 @@ interface HeaderProps {
   onOpenSettings: () => void;
 }
 
+function getAiReadiness(env: EnvStatus | undefined): { tone: "idle" | "green" | "amber"; text: string } {
+  if (!env) return { tone: "idle", text: "Checking AI…" };
+  const active = Object.values(env.ai_providers);
+  const needsGemini = active.includes("gemini");
+  const needsLocal = active.includes("local");
+  const geminiMissing = needsGemini && !env.gemini_configured;
+  const localOffline = needsLocal && !env.local_llm_online;
+
+  if (geminiMissing && localOffline) return { tone: "amber", text: "AI setup needed" };
+  if (geminiMissing) return { tone: "amber", text: "Set Gemini key" };
+  if (localOffline) return { tone: "amber", text: "Local LLM offline" };
+  if (needsGemini && needsLocal) return { tone: "green", text: "AI ready" };
+  return { tone: "green", text: needsLocal ? "Local AI ready" : "Gemini ready" };
+}
+
 export function Header({ page, env, dark, onToggleTheme, onOpenSettings }: HeaderProps) {
-  const geminiText = !env ? "Checking Gemini…" : env.gemini_configured ? "Gemini ready" : "Set Gemini key";
+  const status = getAiReadiness(env);
   const ThemeIcon = dark ? Sun : Moon;
 
   return (
@@ -41,14 +56,14 @@ export function Header({ page, env, dark, onToggleTheme, onOpenSettings }: Heade
           <button
             type="button"
             aria-haspopup="dialog"
-            title="Gemini settings"
+            title="AI settings"
             onClick={onOpenSettings}
             className="inline-flex h-8 items-center gap-2 rounded-md px-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-fg/6 hover:text-fg"
           >
-            <StatusDot tone={!env ? "idle" : env.gemini_configured ? "green" : "amber"} />
-            <span className="max-[419px]:sr-only">{geminiText}</span>
+            <StatusDot tone={status.tone} />
+            <span className="max-[419px]:sr-only">{status.text}</span>
             <Settings aria-hidden className="size-4" />
-            <span className="sr-only">Gemini settings</span>
+            <span className="sr-only">AI settings</span>
           </button>
           <Button
             variant="ghost"

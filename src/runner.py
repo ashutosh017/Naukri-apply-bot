@@ -9,11 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from src import ai_router
 from src.bot_common import RunStats, SafetyPacing
 from src.gemini_ai import ParsedResume
 from src.platforms import all_platforms, get_bot_class, get_platform
 from src.platforms.spec import PlatformSpec
 from src.store import (
+    EnvSettings,
     JobStore,
     _parse_bool,
     build_paths,
@@ -108,8 +110,9 @@ class ApplyRunner:
             return StartResult(False, str(exc))
 
         env = read_env_settings(self.project_root)
-        if not env.gemini_api_key:
-            return StartResult(False, "Gemini API key is missing. Add GEMINI_API_KEY in Settings.")
+        ready, err_msg = ai_router.check_providers_ready(env, ("qa", "note"), use_cache=False)
+        if not ready:
+            return StartResult(False, err_msg)
 
         missing = [
             plan.spec for plan in plans if not self.paths.auth_file_for(plan.spec.id).exists()
@@ -126,7 +129,7 @@ class ApplyRunner:
         if not resume:
             return StartResult(
                 False,
-                "Upload or paste your resume first so Gemini can answer screening questions.",
+                "Upload or paste your resume first so AI can answer screening questions.",
             )
 
         labels = " → ".join(plan.spec.label for plan in plans)
@@ -149,7 +152,7 @@ class ApplyRunner:
             }
             self._thread = threading.Thread(
                 target=self._run_worker,
-                args=(plans, resume, env.gemini_api_key, env.gemini_model),
+                args=(plans, resume, env),
                 daemon=True,
             )
             self._thread.start()
@@ -194,8 +197,7 @@ class ApplyRunner:
         self,
         plans: list[PlatformPlan],
         resume: dict[str, Any],
-        api_key: str,
-        gemini_model: str,
+        env: EnvSettings,
     ) -> None:
         combined = RunStats()
         results: list[dict[str, Any]] = []
@@ -216,7 +218,7 @@ class ApplyRunner:
                         countdown_seconds=None,
                     )
                     outcome, stats = self._run_platform(
-                        plan, resume, store, api_key, gemini_model, saved_answers
+                        plan, resume, store, env, saved_answers
                     )
                     combined = combined.merge(stats)
                     results.append(_result(plan.spec, outcome, stats, stats.stopped_reason))
@@ -249,8 +251,7 @@ class ApplyRunner:
         plan: PlatformPlan,
         resume: dict[str, Any],
         store: JobStore,
-        api_key: str,
-        gemini_model: str,
+        env: EnvSettings,
         saved_answers: list[dict[str, str]],
     ) -> tuple[Outcome, RunStats]:
         """Run one platform. Never raises, so one broken platform cannot end the whole run."""
@@ -261,8 +262,11 @@ class ApplyRunner:
                 resume=resume,
                 store=store,
                 auth_file=self.paths.auth_file_for(platform),
-                api_key=api_key,
-                gemini_model=gemini_model,
+                api_key=env.gemini_api_key,
+                gemini_model=env.gemini_model,
+                ai_providers=env.ai_providers,
+                local_llm_url=env.local_llm_url,
+                local_llm_model=env.local_llm_model,
                 pacing=plan.pacing,
                 saved_answers=saved_answers,
                 stop_event=self._stop_event,

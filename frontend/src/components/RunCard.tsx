@@ -4,10 +4,16 @@ import { ApiError, errorMessage, post, put } from "../lib/api";
 import { buildRunConfig, loadForm, savePacing, saveRecentUrl, type PlatformForm } from "../lib/platformForm";
 import { platformKey, SELECTED_KEY, storedSelection, writeStored } from "../lib/storage";
 import { toast } from "../lib/toast";
-import type { AppState, Platform, Resume } from "../types";
+import type { AiProvider, AiProviders, AppState, Platform, Resume } from "../types";
 import { LiveStrip } from "./LiveStrip";
 import { isSigningIn, PlatformPanel } from "./PlatformPanel";
-import { Button, Card, CardHeader, Skeleton } from "./ui";
+import { Button, Card, CardHeader, Skeleton, StatusDot } from "./ui";
+
+const AI_TASKS: { key: keyof AiProviders; label: string }[] = [
+  { key: "resume", label: "Resume" },
+  { key: "qa", label: "Q&A" },
+  { key: "note", label: "Notes" },
+];
 
 interface RunPayload {
   platforms: string[];
@@ -39,6 +45,7 @@ export function RunCard({ data, online, resume, refresh }: RunCardProps) {
   const [starting, setStarting] = useState(false);
   // The choice a user has just made, shown until the server state includes it.
   const [headlessChoice, setHeadlessChoice] = useState<Record<string, boolean>>({});
+  const [providerChoice, setProviderChoice] = useState<Partial<AiProviders>>({});
 
   // The forms are filled from browser storage once, when the server first lists the platforms.
   useEffect(() => {
@@ -81,6 +88,22 @@ export function RunCard({ data, online, resume, refresh }: RunCardProps) {
       toast(errorMessage(err), "error");
     } finally {
       setHeadlessChoice(({ [id]: _, ...rest }) => rest);
+    }
+  }
+
+  const activeProvider = (task: keyof AiProviders): AiProvider =>
+    providerChoice[task] ?? data?.env.ai_providers[task] ?? (task === "resume" ? "gemini" : "local");
+
+  async function toggleProvider(task: keyof AiProviders) {
+    const next: AiProvider = activeProvider(task) === "local" ? "gemini" : "local";
+    setProviderChoice((prev) => ({ ...prev, [task]: next }));
+    try {
+      await put("/api/settings", { ai_providers: { [task]: next } });
+      await refresh();
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setProviderChoice(({ [task]: _, ...rest }) => rest);
     }
   }
 
@@ -216,6 +239,30 @@ export function RunCard({ data, online, resume, refresh }: RunCardProps) {
       </CardHeader>
 
       {run && <LiveStrip run={run} platforms={platforms} />}
+
+      {data && (
+        <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-subtle px-3 py-2">
+          <span className="mr-1 text-xs font-medium text-muted">AI providers</span>
+          {AI_TASKS.map(({ key, label }) => {
+            const current = activeProvider(key);
+            const ready = current === "local" ? data.env.local_llm_online : data.env.gemini_configured;
+            return (
+              <button
+                key={key}
+                type="button"
+                disabled={!online}
+                title={`Switch ${label} to ${current === "local" ? "Gemini" : "Local"}`}
+                onClick={() => void toggleProvider(key)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 text-xs font-medium text-fg transition-colors hover:bg-fg/5 disabled:opacity-50"
+              >
+                <StatusDot tone={ready ? "green" : "amber"} />
+                <span className="text-muted">{label}:</span>
+                <span>{current === "local" ? "Local" : "Gemini"}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <form id="launchForm" noValidate onSubmit={handleStart} className="mt-4 space-y-3">
         {waitingFor && (

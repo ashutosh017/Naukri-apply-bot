@@ -22,7 +22,7 @@ from typing import Any, Callable, ClassVar, Literal, TypeVar
 
 from playwright.sync_api import BrowserContext, Locator, Page, sync_playwright
 
-from src import gemini_ai
+from src import ai_router, gemini_ai
 from src.bot_common import (
     DEFAULT_USER_AGENT,
     DEFAULT_VIEWPORT,
@@ -47,7 +47,7 @@ from src.form_filler import (
 )
 from src.gemini_ai import ParsedResume
 from src.platforms.spec import PlatformSpec
-from src.store import JobStore
+from src.store import DEFAULT_LOCAL_LLM_MODEL, DEFAULT_LOCAL_LLM_URL, JobStore
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -133,6 +133,9 @@ class PlatformBot(ABC):
         search_url: str = "",
         api_key: str = "",
         gemini_model: str = "",
+        ai_providers: dict[str, str] | None = None,
+        local_llm_url: str = "",
+        local_llm_model: str = "",
         pacing: SafetyPacing | None = None,
         answer_fn: AnswerFn | None = None,
         note_fn: NoteFn | None = None,
@@ -154,8 +157,15 @@ class PlatformBot(ABC):
 
         model = gemini_model.strip() or None
         key = api_key or None
+        # Direct callers that omit ai_providers (e.g. legacy tests passing only api_key) keep Gemini.
+        providers = ai_providers or {"qa": "gemini", "note": "gemini"}
+        qa_provider = providers.get("qa", "gemini")
+        note_provider = providers.get("note", "gemini")
+        resolved_local_url = local_llm_url or DEFAULT_LOCAL_LLM_URL
+        resolved_local_model = local_llm_model or DEFAULT_LOCAL_LLM_MODEL
         self.answer_fn: AnswerFn = answer_fn or (
-            lambda q, opts, ftype, meta, hist: gemini_ai.answer_screening_question(
+            lambda q, opts, ftype, meta, hist: ai_router.answer_screening_question(
+                provider=qa_provider,
                 question=q,
                 options=opts,
                 field_type=ftype,
@@ -165,17 +175,22 @@ class PlatformBot(ABC):
                 qa_history=hist,
                 saved_answers=saved_answers,
                 api_key=key,
-                model=model,
+                gemini_model=model,
+                local_url=resolved_local_url,
+                local_model=resolved_local_model,
             )
         )
         self.note_fn: NoteFn = note_fn or (
-            lambda meta, label: gemini_ai.generate_hiring_note(
+            lambda meta, label: ai_router.generate_hiring_note(
+                provider=note_provider,
                 resume=self.resume,
                 job_meta=meta,
                 prompt_label=label,
                 platform=self.spec.id,
                 api_key=key,
-                model=model,
+                gemini_model=model,
+                local_url=resolved_local_url,
+                local_model=resolved_local_model,
             )
         )
 

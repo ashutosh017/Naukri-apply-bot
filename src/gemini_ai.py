@@ -245,6 +245,14 @@ def _extract_via_textutil(file_bytes: bytes, suffix: str) -> str:
     raise ValueError(f"Could not extract text from {suffix} file.")
 
 
+RESUME_PROMPT = (
+    "Extract and structure every factual detail from the candidate's resume below.\n"
+    "Preserve all technical skills, frameworks, experience years, job titles, companies, "
+    "education, projects, contact info, and location accurately.\n"
+    "Also populate `raw_text` with a clean plain-text transcription of the full resume."
+)
+
+
 def parse_resume_input(
     *,
     text: str | None = None,
@@ -257,12 +265,7 @@ def parse_resume_input(
 ) -> ParsedResume:
     """Parse resume text or uploaded file (.pdf, .docx, .doc, .txt, .md, .rtf) with Gemini."""
     genai_client = _get_client(client=client, api_key=api_key)
-    prompt = (
-        "Extract and structure every factual detail from the candidate's resume below.\n"
-        "Preserve all technical skills, frameworks, experience years, job titles, companies, "
-        "education, projects, contact info, and location accurately.\n"
-        "Also populate `raw_text` with a clean plain-text transcription of the full resume."
-    )
+    prompt = RESUME_PROMPT
 
     contents: Any
     source_text = (text or "").strip()
@@ -416,7 +419,7 @@ class HiringNote(BaseModel):
     )
 
 
-def answer_screening_question(
+def build_screening_prompt(
     *,
     question: str,
     options: list[str] | None,
@@ -426,12 +429,8 @@ def answer_screening_question(
     job_meta: Mapping[str, Any] | None = None,
     qa_history: list[dict[str, str]] | None = None,
     saved_answers: list[dict[str, str]] | None = None,
-    client: genai.Client | None = None,
-    api_key: str | None = None,
-    model: str | None = None,
-) -> ScreeningDecision:
-    """Answer a screening question from the full parsed resume, matching job currency/market norms."""
-    genai_client = _get_client(client=client, api_key=api_key)
+) -> tuple[str, list[str]]:
+    """Build the shared screening Q&A prompt and cleaned option list."""
     resume_dict = resume.model_dump() if isinstance(resume, BaseModel) else dict(resume)
     cleaned_options = [opt.strip() for opt in (options or []) if opt and opt.strip()]
     platform_label = get_platform(platform or "naukri").label
@@ -513,6 +512,35 @@ def answer_screening_question(
         f"PREVIOUS Q&A IN THIS APPLICATION:\n{history_block}\n\n"
         f"CURRENT SCREENING QUESTION:\n{question.strip()}\n"
     )
+    return prompt, cleaned_options
+
+
+def answer_screening_question(
+    *,
+    question: str,
+    options: list[str] | None,
+    resume: ParsedResume | Mapping[str, Any],
+    field_type: str = "text",
+    platform: str = "naukri",
+    job_meta: Mapping[str, Any] | None = None,
+    qa_history: list[dict[str, str]] | None = None,
+    saved_answers: list[dict[str, str]] | None = None,
+    client: genai.Client | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> ScreeningDecision:
+    """Answer a screening question from the full parsed resume, matching job currency/market norms."""
+    genai_client = _get_client(client=client, api_key=api_key)
+    prompt, cleaned_options = build_screening_prompt(
+        question=question,
+        options=options,
+        resume=resume,
+        field_type=field_type,
+        platform=platform,
+        job_meta=job_meta,
+        qa_history=qa_history,
+        saved_answers=saved_answers,
+    )
 
     def _invoke(target_model: str) -> ScreeningDecision:
         response = genai_client.models.generate_content(
@@ -532,6 +560,39 @@ def answer_screening_question(
     )
 
 
+def build_hiring_note_prompt(
+    *,
+    resume: ParsedResume | Mapping[str, Any],
+    job_meta: Mapping[str, Any] | None = None,
+    prompt_label: str = "",
+    platform: str = "wellfound",
+    max_chars: int = 500,
+) -> str:
+    """Build the shared hiring-manager note prompt."""
+    resume_dict = resume.model_dump() if isinstance(resume, BaseModel) else dict(resume)
+    job_block = json.dumps(dict(job_meta or {}), indent=2, ensure_ascii=False)
+    label_hint = prompt_label.strip() or "Write a short note to the hiring manager."
+    return (
+        "Write a concise, genuine 2-3 sentence note to the hiring manager for a job application "
+        f"on {get_platform(platform).label}.\n\n"
+        "RULES:\n"
+        "1. Ground every skill, project, and experience claim strictly in the candidate's resume (including raw_text).\n"
+        "2. Tie the candidate's background directly to the role/company details in JOB CONTEXT.\n"
+        "3. Keep it crisp, human, and direct (no buzzwords, no salutations fluff, no brackets or placeholders like [Company]).\n"
+        f"4. Stay within {max(120, int(max_chars))} characters.\n\n"
+        f"FORM PROMPT:\n{label_hint}\n\n"
+        f"CANDIDATE PARSED RESUME:\n{json.dumps(resume_dict, indent=2, ensure_ascii=False)}\n\n"
+        f"JOB CONTEXT:\n{job_block}\n"
+    )
+
+
+def clamp_hiring_note(note: str, max_chars: int) -> str:
+    cleaned = note.strip()
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-") + "."
+    return cleaned
+
+
 def generate_hiring_note(
     *,
     resume: ParsedResume | Mapping[str, Any],
@@ -545,21 +606,12 @@ def generate_hiring_note(
 ) -> str:
     """Generate a concise 2-3 sentence tailored hiring-manager note for required note fields."""
     genai_client = _get_client(client=client, api_key=api_key)
-    resume_dict = resume.model_dump() if isinstance(resume, BaseModel) else dict(resume)
-    job_block = json.dumps(dict(job_meta or {}), indent=2, ensure_ascii=False)
-    label_hint = prompt_label.strip() or "Write a short note to the hiring manager."
-
-    prompt = (
-        "Write a concise, genuine 2-3 sentence note to the hiring manager for a job application "
-        f"on {get_platform(platform).label}.\n\n"
-        "RULES:\n"
-        "1. Ground every skill, project, and experience claim strictly in the candidate's resume (including raw_text).\n"
-        "2. Tie the candidate's background directly to the role/company details in JOB CONTEXT.\n"
-        "3. Keep it crisp, human, and direct (no buzzwords, no salutations fluff, no brackets or placeholders like [Company]).\n"
-        f"4. Stay within {max(120, int(max_chars))} characters.\n\n"
-        f"FORM PROMPT:\n{label_hint}\n\n"
-        f"CANDIDATE PARSED RESUME:\n{json.dumps(resume_dict, indent=2, ensure_ascii=False)}\n\n"
-        f"JOB CONTEXT:\n{job_block}\n"
+    prompt = build_hiring_note_prompt(
+        resume=resume,
+        job_meta=job_meta,
+        prompt_label=prompt_label,
+        platform=platform,
+        max_chars=max_chars,
     )
 
     def _invoke(target_model: str) -> str:
@@ -581,7 +633,5 @@ def generate_hiring_note(
                 raise
             return raw
 
-    note = _invoke_with_fallback(_invoke, explicit_model=model).strip()
-    if max_chars > 0 and len(note) > max_chars:
-        note = note[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-") + "."
-    return note
+    note = _invoke_with_fallback(_invoke, explicit_model=model)
+    return clamp_hiring_note(note, max_chars)
