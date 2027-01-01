@@ -362,6 +362,7 @@ class PlatformBot(ABC):
         """
         qa: list[dict[str, str]] = []
         previous = ""
+        before_fill = ""
         previous_fields: list[str] = []
         messages: list[str] = []
 
@@ -369,6 +370,13 @@ class PlatformBot(ABC):
             self._save_failed_form(page, card)
             said = f" The form said: {'; '.join(messages)[:300]}" if messages else ""
             return ApplyResult("FAILED", f"{reason}{said}", qa)
+
+        def form_text() -> str | None:
+            container = first_visible(page, form)
+            # No Next or Submit button yet means the step is still loading.
+            if container is None or first_visible(container, advance) is None:
+                return None
+            return f"{page.url}\n{container.inner_text(timeout=2_000)}"
 
         def current_state() -> ApplyResult | str | None:
             interruption = self.interruption(page)
@@ -380,11 +388,7 @@ class PlatformBot(ABC):
                 message = first_visible(page, error)
                 if message:
                     return ApplyResult("FAILED", message.inner_text(timeout=2_000).strip())
-            container = first_visible(page, form)
-            # No Next or Submit button yet means the step is still loading.
-            if container is None or first_visible(container, advance) is None:
-                return None
-            snapshot = f"{page.url}\n{container.inner_text(timeout=2_000)}"
+            snapshot = form_text()
             return snapshot if snapshot != previous else None
 
         for step in range(max_steps):
@@ -397,7 +401,11 @@ class PlatformBot(ABC):
             if state is None:
                 if step == 0:
                     return ApplyResult("NOT_OPENED", "Application form did not open.")
-                return failed(f"No confirmation or next step after step {step}.")
+                # A message shown while typing is already there before the click, so the click
+                # changes nothing. Correct those answers; the same message twice ends the attempt.
+                state = form_text()
+                if state is None or not new_messages(before_fill, state):
+                    return failed(f"No confirmation or next step after step {step}.")
 
             self.emit_job("answering", card, f"Filling step {step + 1} for {card.title}...")
             container = first_visible(page, form)
@@ -407,11 +415,12 @@ class PlatformBot(ABC):
             field_ids = label_fields(container)
             messages = []
             if field_ids and field_ids == previous_fields:
-                messages = new_messages(previous, state)
+                messages = new_messages(before_fill, state)
                 logger.info("%s asked for changes: %s", self.spec.label, messages)
                 mark_errors(container, messages)
                 label_fields(container)
             previous_fields = field_ids
+            before_fill = state
             self.prepare_form(container)
             problem = answer_fields(
                 container,

@@ -29,6 +29,9 @@ MAX_TEXT_CHARS = 28_000
 _T = TypeVar("_T")
 _cached_working_model: str | None = None
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_UNIT = r"(day|week|month|year|hour)s?\b"
+_ASKED_UNIT_RE = re.compile(rf"\b(?:in|how many|number of|no\.? of)\s+(?:\w+\s+)?{_UNIT}", re.IGNORECASE)
+_NUMBER_WITH_UNIT_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*{_UNIT}\.?", re.IGNORECASE)
 
 
 class ParsedResume(BaseModel):
@@ -342,9 +345,19 @@ def _match_verbatim_option(raw_answer: str, options: list[str]) -> str:
     return best_opt
 
 
+def _drop_asked_unit(question: str, answer: str) -> str:
+    """"15 Days" becomes "15" when the question already says "in days". Other units are kept."""
+    asked = _ASKED_UNIT_RE.search(question)
+    given = _NUMBER_WITH_UNIT_RE.fullmatch(answer)
+    if asked and given and asked.group(1).lower() == given.group(2).lower():
+        return given.group(1)
+    return answer
+
+
 def _normalize_decision(
     decision: ScreeningDecision,
     *,
+    question: str = "",
     field_type: str,
     options: list[str],
 ) -> ScreeningDecision:
@@ -381,6 +394,8 @@ def _normalize_decision(
         ans = num_match.group(0) if num_match else "0"
     elif not ans:
         ans = "Yes"
+    elif field_type == "text":
+        ans = _drop_asked_unit(question, ans)
 
     return ScreeningDecision(
         answer=ans,
@@ -453,7 +468,9 @@ def answer_screening_question(
         format_rules = (
             "FIELD TYPE: Short text/chat input.\n"
             "Return ONLY the concise form-ready answer (e.g., '2', '15 Days', '8 LPA' or '$90,000' matching the job currency, 'Yes', "
-            "or a brief 1-sentence response if open-ended). No preamble or commentary."
+            "or a brief 1-sentence response if open-ended). No preamble or commentary.\n"
+            "If the question names the unit or asks for a count or full amount (e.g., 'notice period in days', "
+            "'how many years', 'salary in INR'), return ONLY the number in that unit, such as '15', not '15 Days'."
         )
 
     history_block = (
@@ -510,7 +527,9 @@ def answer_screening_question(
         return _parse_structured(response, ScreeningDecision)
 
     raw_decision = _invoke_with_fallback(_invoke, explicit_model=model)
-    return _normalize_decision(raw_decision, field_type=field_type, options=cleaned_options)
+    return _normalize_decision(
+        raw_decision, question=question, field_type=field_type, options=cleaned_options
+    )
 
 
 def generate_hiring_note(

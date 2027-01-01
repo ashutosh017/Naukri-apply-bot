@@ -237,6 +237,48 @@ class LinkedInContractTests(PlatformContract, unittest.TestCase):
         self.assertIn("I agree to the terms", answers)
         self.assertNotIn("Send me updates", " ".join(asked))
 
+    def test_corrects_an_answer_rejected_while_typing(self) -> None:
+        # LinkedIn shows "Invalid input" before Next is clicked, and the click then changes nothing.
+        self.form_html = """
+          <dialog open data-testid="dialog"><h2>Apply to Acme</h2>
+            <div><p>Please enter your notice period in days*</p><p>Example: 45</p><div>
+              <div><input required id="days" type="text" aria-describedby="days-info"
+                aria-label="Please enter your notice period in days" /></div>
+              <div id="days-info"><p id="err"></p><div><p id="count">0/20</p></div></div></div></div>
+            <footer><button type="button" id="send"><span>Next</span></button></footer></dialog>"""
+        script = """<script>
+          const valid = () => /^\\d+$/.test(document.getElementById('days').value);
+          document.addEventListener('input', (e) => {
+            document.getElementById('err').textContent = valid() ? '' : 'Invalid input';
+            document.getElementById('count').textContent = e.target.value.length + '/20';
+          });
+          document.addEventListener('click', (e) => {
+            if (!e.target.closest('#send') || !valid()) return;
+            formSlot.innerHTML = ''; applySlot.innerHTML = cfg.applied;
+          });</script></body>"""
+        job = self.job_page(self.apply_html).replace("</body>", script)
+        routes = {
+            **self.listing_routes([["6600001", "6600002"]]),
+            **self.job_routes({"6600001": job, "6600002": job}),
+        }
+        asked: list[str] = []
+
+        def choose(question: str, _options: list[str] | None) -> str:
+            asked.append(question)
+            # The first job's answer is corrected. The second job's never is, so it must give up.
+            return "15" if len(asked) == 2 else "15 Days"
+
+        with patch.object(self, "choose_answer", choose):
+            self.run_bot(routes)
+
+        saved = {job["job_id"]: job for job in self.store.list_jobs()}
+        self.assertEqual(saved["6600001"]["status"], "APPLIED", saved["6600001"]["detail"])
+        self.assertEqual([qa["answer"] for qa in saved["6600001"]["qa"]], ["15"])
+        self.assertIn('did not accept "15 Days". Its message: Invalid input', asked[1])
+        self.assertEqual(saved["6600002"]["status"], "FAILED")
+        self.assertIn("Invalid input", saved["6600002"]["detail"])
+        self.assertEqual(len(asked), 4)
+
     def test_stuck_form_is_reported_and_saved(self) -> None:
         form = self.form_html.replace("data-c-submit", "id='send'").replace(
             "<footer>", "<div><b id='err'></b></div><footer>"

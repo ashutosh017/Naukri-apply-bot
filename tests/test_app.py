@@ -316,6 +316,21 @@ class GeminiAITests(unittest.TestCase):
         self.assertEqual(num_dec.answer, "2")
         self.assertEqual(num_dec.source, "resume")
 
+        # A plain text box drops the unit only when the question already names that unit
+        for question, answer, expected in (
+            ("Please enter your notice period in days", "15 Days", "15"),
+            ("How many years of Python experience do you have?", "2 years", "2"),
+            ("Please enter your notice period in days", "2 months", "2 months"),
+            ("What is your notice period?", "15 Days", "15 Days"),
+        ):
+            fake_client.models.generate_content.return_value = SimpleNamespace(
+                parsed=ScreeningDecision(answer=answer, source="guess"), text=""
+            )
+            text_dec = answer_screening_question(
+                question=question, options=None, field_type="text", resume=resume, client=fake_client
+            )
+            self.assertEqual(text_dec.answer, expected, question)
+
         # Out-of-resume radio option matches verbatim and marks guess
         fake_client.models.generate_content.return_value = SimpleNamespace(
             parsed=ScreeningDecision(
