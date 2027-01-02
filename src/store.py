@@ -537,7 +537,7 @@ class JobStore:
                 continue
             question = _clean_guess_question(item.get("question"))
             answer = str(item.get("answer") or "").strip()
-            if question and answer:
+            if question and answer and answer.lower() != question.lower():
                 guesses[_question_key(question)] = (question, answer)
         self._conn.executemany(
             """

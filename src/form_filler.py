@@ -171,7 +171,7 @@ _SCAN_FIELDS_JS = """(root) => {
                             const lbl = c.id
                                 ? root.querySelector(`label[for="${CSS.escape(c.id)}"]`)
                                 : c.closest('label');
-                            const optText = clean(c.dataset.botOption || (lbl ? lbl.textContent : c.value)) || qLabel;
+                            const optText = clean(c.dataset.botOption || (lbl ? lbl.textContent : c.value)) || 'Yes';
                             const optIdx = tagEl(c);
                             options.push({ text: optText, idx: optIdx });
                         }
@@ -338,12 +338,15 @@ _LABEL_FIELDS_JS = """(form) => {
     const legend = box === form ? '' : text(box.querySelector('legend')) || ariaName(box);
     const alone = !isRadio && members.length === 1;
     for (const member of members) {
-      const option = ownLabel(member) || ariaName(member) || text(member.nextElementSibling)
-        || text(member.parentElement);
-      if (option) member.dataset.botOption = option;
+      const parentText = text(member.parentElement);
+      const safeParent = (!legend || !parentText.includes(legend)) ? parentText : '';
+      const rawOption = ownLabel(member) || ariaName(member) || text(member.nextElementSibling)
+        || safeParent || clean(member.value);
       member.dataset.botGroup = String(groups);
-      const question = alone ? option : legend || textBefore(box === form ? el : box);
+      const question = alone ? (ownLabel(member) || ariaName(member) || text(member.nextElementSibling) || parentText) : (legend || textBefore(box === form ? el : box));
       if (question) member.dataset.botQuestion = question;
+      const option = alone ? 'Yes' : rawOption;
+      if (option && option !== question) member.dataset.botOption = option;
     }
   }
   // A single optional tick box ("send me updates") is left alone unless the form asks for it.
@@ -442,9 +445,12 @@ def answer_fields(
         question = label or "Please answer this application question."
         if field.get("error"):
             question += f'\n(The form did not accept "{value}". Its message: {field["error"]})'
+        raw_options = [option["text"] for option in field["options"]]
+        if len(raw_options) == 1 and raw_options[0].strip().lower() == label.strip().lower():
+            raw_options = []
         decision = answer_fn(
             question,
-            [option["text"] for option in field["options"]] or None,
+            raw_options or None,
             field["kind"],
             job_meta,
             qa,
